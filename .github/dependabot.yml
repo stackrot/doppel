@@ -1,8 +1,16 @@
 version: 2
 updates:
   # Workflows pin actions to commits with the tag in a comment on the same
-  # line, and Dependabot updates both.
+  # line, and Dependabot updates both. Every action that has moved comes in
+  # one pull request a month, so CI and any deploy run once for the lot
+  # rather than once per action. The week's cooldown keeps a release that
+  # gets pulled out of an auto-merged PR. Security updates ignore both.
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
