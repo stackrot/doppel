@@ -3,10 +3,28 @@ name: CI
 on:
   push:
     branches: [main]
+    # None of these is built or audited, so a push of only these starts
+    # nothing. Pull requests aren't filtered: the ruleset requires both
+    # checks, and a check that a filter skips never reports.
+    paths-ignore:
+      - "**/*.md"
+      - docs/**
+      - .gitignore
+      - .github/ISSUE_TEMPLATE/**
+      - .github/dependabot.yml
+      - .github/workflows/claude-review.yml
+      - .github/workflows/claude.yml
+      - .github/workflows/notify.yml
+      - .github/workflows/pr-policy.yml
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A newer commit on a pull request supersedes its run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
