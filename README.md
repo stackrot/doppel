@@ -32,7 +32,7 @@ with each of the clips inside it.
 - ffmpeg and ffprobe.
 - A VAAPI driver if you want video decoded on the GPU. Without one, doppel
   decodes on the CPU.
-- A Wayland or X11 desktop, and libxkbcommon.
+- A Wayland or X11 desktop, libxkbcommon and fontconfig.
 - libjpeg-turbo, SQLite and curl.
 - Rust 1.95 or newer to build it.
 

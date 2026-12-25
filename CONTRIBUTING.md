@@ -60,8 +60,8 @@ code.
 
 ## Development
 
-Building needs Rust 1.95 or newer, libjpeg-turbo 3.0 or newer, SQLite and
-libxkbcommon with its X11 part.
+Building needs Rust 1.95 or newer, libjpeg-turbo 3.0 or newer, SQLite,
+fontconfig and libxkbcommon with its X11 part.
 Running doppel also needs the GPU driver and tools listed under Requirements
 in `README.md`.
 
