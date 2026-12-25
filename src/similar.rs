@@ -4,9 +4,12 @@
 //! distribution, which suppresses whatever most files share (one desktop
 //! across a thousand screenshots, say) and leaves what tells copies apart.
 
+use std::collections::HashSet;
+
 use anyhow::{Result, anyhow};
 use burn_tensor::{DType, Device, Int, Tensor, TensorData, f16};
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
+use rayon::prelude::*;
 
 use crate::model::DIM;
 
@@ -111,9 +114,38 @@ fn prepare(
 	(y / len).cast(DType::F16)
 }
 
+/// The best row of each owner scoring at least `threshold`, for the `k` best
+/// owners. Owners' rows are contiguous.
+fn best_per_owner(
+	sims: &[f32],
+	owners: &[u32],
+	k: usize,
+	threshold: f32,
+) -> Vec<(usize, f32)> {
+	let mut best: Vec<(usize, f32)> = Vec::new();
+	let mut last = None;
+	for (col, (&sim, &owner)) in sims.iter().zip(owners).enumerate() {
+		if sim < threshold {
+			continue;
+		}
+		if last != Some(owner) {
+			best.push((col, sim));
+			last = Some(owner);
+		} else if let Some(b) = best.last_mut()
+			&& sim > b.1
+		{
+			*b = (col, sim);
+		}
+	}
+	best.sort_by(|a, b| b.1.total_cmp(&a.1));
+	best.truncate(k);
+	best
+}
+
 /// For every row, its `k` most similar rows belonging to a different owner,
 /// keeping those at or above `threshold` (cosine after whitening fitted on
-/// `basis`).
+/// `basis`). Where one owner's look-alike rows (a long static shot) would
+/// crowd others out of the `k`, each owner counts once instead.
 pub fn search(
 	device: &Device,
 	vecs: &[f16],
@@ -141,8 +173,8 @@ pub fn search(
 		let same = rows
 			.expand([b, m])
 			.equal(own.clone().reshape([1, m]).expand([b, m]));
-		let (vals, idx) =
-			sims.mask_fill(same, -1.0).topk_with_indices(k, 1);
+		let sims = sims.mask_fill(same, -1.0);
+		let (vals, idx) = sims.clone().topk_with_indices(k, 1);
 		let err = |e| anyhow!("{e:?}");
 		let vals = vals
 			.into_data()
@@ -152,15 +184,51 @@ pub fn search(
 			.into_data()
 			.try_into_vec_as::<i64>()
 			.map_err(err)?;
-		for (n, (&sim, &col)) in vals.iter().zip(&idx).enumerate() {
-			if sim >= threshold {
-				let row = r0 + n / k;
-				hits.push(Hit {
-					row,
-					col: col as usize,
-					sim,
-				});
+		let mut crowded: Vec<i32> = Vec::new();
+		let rows = vals.chunks_exact(k).zip(idx.chunks_exact(k));
+		for (n, (vals, idx)) in rows.enumerate() {
+			let own: HashSet<u32> = idx
+				.iter()
+				.map(|&c| owners[c as usize])
+				.collect();
+			let full = vals.iter().all(|&v| v >= threshold);
+			if full && own.len() < k {
+				crowded.push(n as i32);
+				continue;
 			}
+			for (&sim, &col) in vals.iter().zip(idx) {
+				if sim >= threshold {
+					hits.push(Hit {
+						row: r0 + n,
+						col: col as usize,
+						sim,
+					});
+				}
+			}
+		}
+		if crowded.is_empty() {
+			continue;
+		}
+		let pick = Tensor::<1, Int>::from_data(
+			TensorData::new(crowded.clone(), [crowded.len()]),
+			device,
+		);
+		let rows = sims
+			.select(0, pick)
+			.into_data()
+			.try_into_vec_as::<f32>()
+			.map_err(err)?;
+		let found: Vec<Vec<(usize, f32)>> = rows
+			.par_chunks_exact(m)
+			.map(|r| best_per_owner(r, owners, k, threshold))
+			.collect();
+		for (&n, best) in crowded.iter().zip(found) {
+			let row = r0 + n as usize;
+			hits.extend(best.into_iter().map(|(col, sim)| Hit {
+				row,
+				col,
+				sim,
+			}));
 		}
 	}
 	Ok(hits)

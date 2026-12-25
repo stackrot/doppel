@@ -63,6 +63,10 @@ const PHASH_FLOOR: f32 = 0.45;
 const MIN_COVER: f32 = 0.5;
 const NEAR_COVER: f32 = 0.8;
 
+/// Cosine between consecutive frames' raw descriptors at or above which
+/// nothing has happened in between.
+const SAME_SHOT: f32 = 0.98;
+
 type Edge = (usize, usize, Link, f32);
 
 /// Whitened cosine thresholds for counting two images, or two video
@@ -162,6 +166,24 @@ fn image_edges(
 		.collect())
 }
 
+/// `vecs` without rows that barely differ from the last one kept.
+fn distinct(vecs: &[f16]) -> Vec<f16> {
+	let mut out: Vec<f16> = Vec::new();
+	for row in vecs.as_chunks::<DIM>().0 {
+		let last = &out[out.len().saturating_sub(DIM)..];
+		// Descriptors are unit length.
+		let cos: f32 = row
+			.iter()
+			.zip(last)
+			.map(|(a, b)| a.to_f32() * b.to_f32())
+			.sum();
+		if cos < SAME_SHOT {
+			out.extend_from_slice(row);
+		}
+	}
+	out
+}
+
 /// Two videos match when most sampled frames of the shorter one have a
 /// close frame in the other, which also catches trimmed clips.
 fn video_edges(
@@ -176,7 +198,9 @@ fn video_edges(
 	}
 	// Frames from a handful of films are too uniform to whiten against on
 	// their own; images, when present, broaden the basis.
-	let mut basis = vecs.clone();
+	// Repeats of one static shot would dominate the statistics, and hide
+	// what its copies share, so they count once.
+	let mut basis = distinct(&vecs);
 	basis.extend(embedded(entries, records, Kind::Image).1);
 	let hits = similar::search(
 		dev, &vecs, &basis, &owners, NEIGHBOURS, threshold,
