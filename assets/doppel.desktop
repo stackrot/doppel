@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=doppel
+GenericName=Duplicate Finder
+Exec=doppel
+Icon=doppel
+Categories=Graphics;
+Keywords=duplicate;photo;image;video;dedupe;
+StartupWMClass=doppel
