@@ -239,7 +239,10 @@ pub fn still(path: &Path, info: &Info) -> Result<DynamicImage> {
 	Ok(DynamicImage::ImageRgb8(img))
 }
 
-/// Full-size frames from MOMENTS spread over a video, for
+/// Scales each side down to decode::DETAIL, where it is longer.
+const FIT: &str = "scale=w='min(1024,iw)':h='min(1024,ih)':flags=bilinear";
+
+/// Large frames from MOMENTS spread over a video, for
 /// `decode::difference`.
 pub fn details(path: &Path, info: &Info) -> Result<Vec<Detail>> {
 	// Whole seconds, so that copies agree on the moments.
@@ -247,7 +250,7 @@ pub fn details(path: &Path, info: &Info) -> Result<Vec<Detail>> {
 	(0..MOMENTS)
 		.map(|k| {
 			let at = (k as f64 + 0.5) * step;
-			Ok(decode::detail(frame_at(path, at, "null")?))
+			Ok(decode::detail(frame_at(path, at, FIT)?))
 		})
 		.collect()
 }

@@ -134,7 +134,7 @@ a changed date. A change can still go unseen when its text is too small to
 read at that size, or when one copy is a thumbnail. Animations are compared
 at eight moments and must run for the same time. Videos need the same length
 and matching thumbnails of every sampled frame. If little moves in them, as
-with a fixed camera or a screen recording, eight full-size frames must match
+with a fixed camera or a screen recording, eight larger frames must match
 too, but anything brief or small between those can be missed. Blank pictures
 are never near copies of each other. Copies that fail the check are still
 grouped, as similar.

@@ -27,6 +27,9 @@ const SHORT: u32 = 256;
 const FLAT: f32 = 6.0;
 /// Moments an animation is sampled at, spread evenly over its length.
 pub const MOMENTS: usize = 8;
+/// Memory one frame of an animation may take, as the image crate allows a
+/// still.
+const MAX_BYTES: u64 = 512 << 20;
 /// What transparent pixels are laid over: black and white both show on it.
 const BACKDROP: u32 = 128;
 /// Side of the greyscale copies `difference` compares.
@@ -342,7 +345,10 @@ fn decode(path: &Path, bytes: &[u8], short: u32) -> Result<(Loaded, bool)> {
 		closed = [bytes, b";"].concat();
 		bytes = &closed;
 	}
-	if let Some(img) = animation(bytes) {
+	if animated(bytes).is_some() {
+		check_size(bytes)?;
+	}
+	if let Some(img) = animation(bytes, short) {
 		return Ok((img, false));
 	}
 	match image::load_from_memory(bytes) {
@@ -407,9 +413,33 @@ fn animated(bytes: &[u8]) -> Option<Frames<'_>> {
 	}
 }
 
+/// Refuses canvases over MAX_BYTES, which the image crate only does for
+/// stills.
+fn check_size(bytes: &[u8]) -> Result<()> {
+	let (w, h) = full_size(bytes).context("no dimensions")?;
+	if w as u64 * h as u64 * 4 > MAX_BYTES {
+		bail!("animation too large at {w}x{h}");
+	}
+	Ok(())
+}
+
+/// Reduces the short side to `short`, so a large animation's MOMENTS can be
+/// held together.
+fn shrink(img: RgbImage, short: u32) -> RgbImage {
+	let (w, h) = img.dimensions();
+	let min = w.min(h);
+	if min <= short {
+		return img;
+	}
+	let to = |v: u32| (v as u64 * short as u64 / min as u64) as u32;
+	let opts = ResizeOptions::new()
+		.resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+	resize(&img, to(w), to(h), &opts)
+}
+
 /// Samples an animation at MOMENTS. `None` for stills, and for anything
 /// whose first frame won't decode.
-fn animation(bytes: &[u8]) -> Option<Loaded> {
+fn animation(bytes: &[u8], short: u32) -> Option<Loaded> {
 	let mut damaged = false;
 	let mut clock = 0.0;
 	let mut ends = Vec::new();
@@ -440,6 +470,7 @@ fn animation(bytes: &[u8]) -> Option<Loaded> {
 		let shown = picks.iter().filter(|&&p| p == i).count();
 		if shown > 0 {
 			let img = opaque(f.ok()?.into_buffer().into());
+			let img = shrink(img, short);
 			frames.extend(std::iter::repeat_n(img, shown));
 		}
 	}
@@ -895,6 +926,18 @@ mod tests {
 			gif.encode_frame(Frame::from_parts(img, 0, 0, delay))
 				.unwrap();
 		}
+	}
+
+	#[test]
+	fn refuses_animations_of_absurd_size() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("a.gif");
+		film(&path, 40, 3);
+		let mut gif = std::fs::read(&path).unwrap();
+		// The canvas size, which costs no bytes in the file.
+		gif[6..10].fill(0xff);
+		std::fs::write(&path, gif).unwrap();
+		assert!(image(&path).is_err());
 	}
 
 	#[test]
