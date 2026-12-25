@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Bump when the model or preprocessing changes so stale embeddings are
 /// recomputed.
-const EMBED_TAG: &str = "dinov2-base/224/255p/gem4/v4";
+const EMBED_TAG: &str = "dinov2-base/224/255p/gem4/v5";
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Info {
@@ -22,10 +22,13 @@ pub struct Info {
 	pub duration: f64,
 	pub codec: String,
 	pub bitrate: u64,
-	/// Frames in an image file: 1 unless it is animated. 0 for videos.
+	/// Frames or pages in an image file, usually 1. 0 for videos and for
+	/// TIFFs whose pages can't be counted.
 	pub frames: u32,
 	/// Part of the picture or footage is missing or unreadable.
 	pub damaged: bool,
+	/// An image stored without loss, going by its format.
+	pub lossless: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,6 +44,8 @@ pub struct Record {
 	pub embed: Option<Vec<f16>>,
 	/// An image with next to no detail, which looks like any other.
 	pub flat: bool,
+	/// How far an image is from grey, from 0 to 255.
+	pub spread: u8,
 	/// Every sampled frame of a video in miniature, back to back. Held
 	/// only until the cache has them.
 	pub thumbs: Option<Vec<u8>>,
@@ -75,6 +80,8 @@ fn upgrade(conn: &Connection) -> Result<()> {
 	for (name, kind) in [
 		("frames", "INTEGER NOT NULL DEFAULT 0"),
 		("damaged", "INTEGER NOT NULL DEFAULT 0"),
+		("lossless", "INTEGER NOT NULL DEFAULT 0"),
+		("spread", "INTEGER NOT NULL DEFAULT 0"),
 		("flat", "INTEGER NOT NULL DEFAULT 0"),
 		("thumbs", "BLOB"),
 	] {
@@ -108,6 +115,8 @@ impl Cache {
 				embed BLOB,
 				frames INTEGER NOT NULL DEFAULT 0,
 				damaged INTEGER NOT NULL DEFAULT 0,
+				lossless INTEGER NOT NULL DEFAULT 0,
+				spread INTEGER NOT NULL DEFAULT 0,
 				flat INTEGER NOT NULL DEFAULT 0,
 				thumbs BLOB);
 			CREATE TABLE IF NOT EXISTS pairs (
@@ -146,7 +155,7 @@ impl Cache {
 		let mut stmt = self.conn.prepare(&format!(
 			"SELECT path, size, mtime, hash, phash, width, height,
 				duration, codec, bitrate, {embed}, frames,
-				damaged, flat
+				damaged, flat, lossless, spread
 			FROM files WHERE path = ?1 OR path > ?2 AND path < ?3",
 		))?;
 		let mut out = HashMap::new();
@@ -178,9 +187,10 @@ impl Cache {
 			let mut stmt = tx.prepare_cached(
 				"INSERT INTO files (path, size, mtime, hash, phash,
 					width, height, duration, codec, bitrate,
-					embed, frames, damaged, flat, thumbs)
+					embed, frames, damaged, flat, thumbs,
+					lossless, spread)
 				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-					?11, ?12, ?13, ?14, ?15)
+					?11, ?12, ?13, ?14, ?15, ?16, ?17)
 				ON CONFLICT (path) DO UPDATE SET
 					hash = excluded.hash,
 					phash = excluded.phash,
@@ -191,6 +201,8 @@ impl Cache {
 					bitrate = excluded.bitrate,
 					frames = excluded.frames,
 					damaged = excluded.damaged,
+					lossless = excluded.lossless,
+					spread = excluded.spread,
 					flat = excluded.flat,
 					embed = iif(size = excluded.size
 						AND mtime = excluded.mtime,
@@ -227,6 +239,8 @@ impl Cache {
 					info.is_some_and(|i| i.damaged),
 					r.flat,
 					r.thumbs,
+					info.is_some_and(|i| i.lossless),
+					r.spread,
 				])?;
 			}
 		}
@@ -298,6 +312,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
 			bitrate: r.get::<_, i64>(9)? as u64,
 			frames: r.get(11)?,
 			damaged: r.get(12)?,
+			lossless: r.get(14)?,
 		}),
 		None => None,
 	};
@@ -315,6 +330,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
 				.collect()
 		}),
 		flat: r.get(13)?,
+		spread: r.get(15)?,
 		thumbs: None,
 		failed: false,
 	};

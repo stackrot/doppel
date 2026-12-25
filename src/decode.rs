@@ -61,6 +61,9 @@ pub struct Decoded {
 	/// Seconds an animation runs for, 0 for a still.
 	pub duration: f64,
 	pub damaged: bool,
+	pub lossless: bool,
+	/// See `spread`.
+	pub spread: u8,
 }
 
 /// A picture file's frames, at no less than a requested size.
@@ -128,6 +131,8 @@ pub fn image(path: &Path) -> Result<Decoded> {
 		frames: img.count,
 		duration: img.duration,
 		damaged: img.damaged,
+		lossless: lossless(&bytes),
+		spread: img.frames.iter().map(spread).max().unwrap_or(0),
 	})
 }
 
@@ -535,6 +540,102 @@ fn full_size(bytes: &[u8]) -> Option<(u32, u32)> {
 		.ok()?
 		.into_dimensions()
 		.ok()
+}
+
+/// Whether a file's format keeps every pixel it is given. Palettes and
+/// shallow depths don't count: they are often reductions of a fuller copy.
+fn lossless(bytes: &[u8]) -> bool {
+	let short = |at: usize| {
+		let b = bytes.get(at..at + 2)?;
+		Some(u16::from_le_bytes([b[0], b[1]]))
+	};
+	match image::guess_format(bytes) {
+		// Bit depth and colour type, 3 being a palette.
+		Ok(ImageFormat::Png) => {
+			bytes.get(24).is_some_and(|&depth| depth >= 8)
+				&& bytes.get(25).is_some_and(|&c| c != 3)
+		}
+		// Bits per pixel.
+		Ok(ImageFormat::Bmp) => short(28).is_some_and(|n| n >= 24),
+		Ok(ImageFormat::WebP) => webp_lossless(bytes),
+		Ok(ImageFormat::Tiff) => tiff(bytes).is_some_and(|t| t.0),
+		_ => false,
+	}
+}
+
+/// Whether a still WebP's picture is in a VP8L chunk.
+fn webp_lossless(bytes: &[u8]) -> bool {
+	let mut at = 12;
+	while let Some(head) = bytes.get(at..at + 8) {
+		match &head[..4] {
+			b"VP8L" => return true,
+			b"VP8 " | b"ANMF" => return false,
+			_ => {}
+		}
+		let len = u32::from_le_bytes(head[4..].try_into().unwrap());
+		// Chunks are padded to an even length.
+		at += 8 + (len as usize).next_multiple_of(2);
+	}
+	false
+}
+
+/// Whether a TIFF's first page is stored without loss, and its page count.
+/// `None` for anything malformed, and for BigTIFF.
+fn tiff(bytes: &[u8]) -> Option<(bool, u32)> {
+	const PALETTE: u32 = 3;
+	const SHORT_TYPE: u32 = 3;
+	const MAX_PAGES: u32 = 10_000;
+	let little = bytes.starts_with(b"II");
+	let int = |at: usize, len: usize| {
+		let b = bytes.get(at..at.checked_add(len)?)?;
+		let add = |n: u32, b: &u8| n << 8 | *b as u32;
+		Some(if little {
+			b.iter().rev().fold(0, add)
+		} else {
+			b.iter().fold(0, add)
+		})
+	};
+	if int(2, 2)? != 42 {
+		return None;
+	}
+	// The first value of a page's tag; short ones that fit sit in place.
+	let get = |page: usize, tag: u32| {
+		let at = (0..int(page, 2)? as usize)
+			.map(|k| page + 2 + 12 * k)
+			.find(|&at| int(at, 2) == Some(tag))?;
+		if int(at + 2, 2)? != SHORT_TYPE {
+			return int(at + 8, 4);
+		}
+		if int(at + 4, 4)? > 2 {
+			return int(int(at + 8, 4)? as usize, 2);
+		}
+		int(at + 8, 2)
+	};
+	let first = int(4, 4)? as usize;
+	// None, LZW, Deflate (both codes), PackBits and Zstandard.
+	let kept = [1, 5, 8, 32946, 32773, 50000];
+	let lossless = kept.contains(&get(first, 259).unwrap_or(1))
+		&& get(first, 258).unwrap_or(1) >= 8
+		&& get(first, 262) != Some(PALETTE);
+	let (mut pages, mut page) = (0, first);
+	for _ in 0..MAX_PAGES {
+		// The lowest bit marks a thumbnail of another page.
+		pages += (get(page, 254).unwrap_or(0) & 1 == 0) as u32;
+		page = int(page + 2 + 12 * int(page, 2)? as usize, 4)? as usize;
+		if page == 0 {
+			break;
+		}
+	}
+	Some((lossless, pages.max(1)))
+}
+
+/// The widest gap between a pixel's channels: 0 when all is grey.
+fn spread(img: &RgbImage) -> u8 {
+	let gap = |p: &image::Rgb<u8>| {
+		let [r, g, b] = p.0;
+		r.max(g).max(b) - r.min(g).min(b)
+	};
+	img.pixels().map(gap).max().unwrap_or(0)
 }
 
 fn orientation(bytes: &[u8]) -> Option<Orientation> {
@@ -990,6 +1091,65 @@ mod tests {
 		assert_eq!(apart(&at("a.gif"), &at("a.gif")), 0.0);
 		assert!(apart(&at("a.gif"), &at("b.gif"))
 			> crate::group::NEAR_DIFF);
+	}
+
+	#[test]
+	fn knows_which_files_are_lossless() {
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		let page = document(1);
+		for name in ["a.png", "a.bmp", "a.tiff", "a.webp"] {
+			let d = save(page.clone(), &at(name));
+			assert!(d.lossless, "{name}");
+		}
+		assert!(!save(page.clone(), &at("a.jpg")).lossless);
+		film(&at("a.gif"), 40, 2);
+		assert!(!image(&at("a.gif")).unwrap().lossless);
+		// A palette, and a lossy WebP behind an extended header.
+		let mut png = std::fs::read(at("a.png")).unwrap();
+		png[25] = 3;
+		assert!(!lossless(&png));
+		let webp = b"RIFF\x20\0\0\0WEBPVP8X\x03\0\0\0abc\0VP8 \0\0\0\0";
+		assert!(!lossless(webp));
+	}
+
+	#[test]
+	fn counts_tiff_pages() {
+		// Two pages of uncompressed 8-bit grey, then a thumbnail.
+		let mut b = b"II*\0\x08\0\0\0".to_vec();
+		for (k, kind) in [0u32, 0, 1].into_iter().enumerate() {
+			let tags = [(254, 4, kind), (258, 3, 8), (259, 3, 1)];
+			b.extend((tags.len() as u16).to_le_bytes());
+			for (tag, typ, value) in tags {
+				b.extend((tag as u16).to_le_bytes());
+				b.extend((typ as u16).to_le_bytes());
+				b.extend(1u32.to_le_bytes());
+				b.extend(value.to_le_bytes());
+			}
+			let next = if k < 2 { b.len() as u32 + 4 } else { 0 };
+			b.extend(next.to_le_bytes());
+		}
+		assert_eq!(tiff(&b), Some((true, 2)));
+		// A chain that loops must still end.
+		let at = b.len() - 4;
+		b[at] = 8;
+		assert!(tiff(&b).is_some());
+		b.truncate(60);
+		assert_eq!(tiff(&b), None);
+	}
+
+	#[test]
+	fn spots_a_little_colour() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut page = document(1);
+		let at = dir.path().join("a.jpg");
+		assert_eq!(save(page.clone(), &at).spread, 0);
+		for x in 500..800 {
+			for y in 1300..1308 {
+				page.put_pixel(x, y, Rgb([20, 40, 200]));
+			}
+		}
+		assert!(save(page, &at).spread > crate::group::TINTED);
 	}
 
 	#[test]

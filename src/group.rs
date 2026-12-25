@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::analyse;
-use crate::cache::{Cache, Record};
+use crate::cache::{Cache, Info, Record};
 use crate::decode::{self, Detail};
 use crate::model::DIM;
 use crate::scan::{Entry, Kind};
@@ -78,6 +78,11 @@ const NEAR_THUMB: u8 = 16;
 const SAME_SHOT: f32 = 0.98;
 /// Picture pairs decoded at a time.
 const CHUNK: usize = 128;
+
+/// `Record::spread` up to which an image is all greys, and above which it is
+/// plainly in colour.
+const GREY: u8 = 2;
+pub const TINTED: u8 = 24;
 
 type Edge = (usize, usize, Link, f32);
 
@@ -519,16 +524,16 @@ fn components(
 			}
 		}
 	}
-	let by_rank = |a: &usize, b: &usize| rank(entries, records, *a, *b);
+	let by_bulk = |a: &usize, b: &usize| bulk(entries, records, *a, *b);
 	for unit in units.values_mut() {
-		unit.sort_by(by_rank);
+		unit.sort_by(by_bulk);
 	}
 	let degree = |u: &usize| adj.get(u).map_or(0, |n| n.len());
 	let mut order: Vec<usize> = units.keys().copied().collect();
 	order.sort_by(|a, b| {
 		degree(b)
 			.cmp(&degree(a))
-			.then(by_rank(&units[a][0], &units[b][0]))
+			.then(by_bulk(&units[a][0], &units[b][0]))
 	});
 	let mut claimed = HashSet::new();
 	let mut groups = Vec::new();
@@ -599,7 +604,7 @@ fn components(
 				set,
 			}));
 		}
-		members.sort_by(|a, b| by_rank(&a.entry, &b.entry));
+		sort_best_first(entries, records, &mut members);
 		let link = members.iter().map(|m| m.link).max().unwrap();
 		// Edits can outrank their source (a border adds pixels, a
 		// re-save adds bytes), so suggest the leader instead: the file
@@ -643,18 +648,42 @@ pub fn reclaimable(entries: &[Entry], g: &Group) -> u64 {
 	g.members[1..].iter().map(|m| entries[m.entry].size).sum()
 }
 
-/// Best first: undamaged, most pixels, longest, highest bitrate, largest file, oldest,
-/// shortest path.
-fn rank(entries: &[Entry], records: &[Record], a: usize, b: usize) -> Ordering {
+/// Best first: undamaged, most pixels, longest, lossless, then by `bulk`. A
+/// JPEG can outweigh the PNG it was made from, so size alone can't tell which
+/// copy is the better one. A grey file gets no credit for being lossless when
+/// another copy still has its colours.
+fn sort_best_first(
+	entries: &[Entry],
+	records: &[Record],
+	members: &mut [Member],
+) {
+	let tinted = members.iter().any(|m| records[m.entry].spread > TINTED);
 	let key = |i: usize| {
 		let info = records[i].info.clone().unwrap_or_default();
-		(
-			!info.damaged,
-			info.width as u64 * info.height as u64,
-			(info.duration * 10.0) as u64,
-			info.bitrate,
-			entries[i].size,
-		)
+		let faded = tinted && records[i].spread <= GREY;
+		(shape(&info), info.lossless && !faded)
+	};
+	members.sort_by(|a, b| {
+		key(b.entry)
+			.cmp(&key(a.entry))
+			.then_with(|| bulk(entries, records, a.entry, b.entry))
+	});
+}
+
+fn shape(info: &Info) -> (bool, u64, u64) {
+	(
+		!info.damaged,
+		info.width as u64 * info.height as u64,
+		(info.duration * 10.0) as u64,
+	)
+}
+
+/// Undamaged, most pixels, longest, highest bitrate, largest file, oldest,
+/// shortest path.
+fn bulk(entries: &[Entry], records: &[Record], a: usize, b: usize) -> Ordering {
+	let key = |i: usize| {
+		let info = records[i].info.clone().unwrap_or_default();
+		(shape(&info), info.bitrate, entries[i].size)
 	};
 	key(b).cmp(&key(a))
 		.then(entries[a].mtime.cmp(&entries[b].mtime))
@@ -668,7 +697,6 @@ fn rank(entries: &[Entry], records: &[Record], a: usize, b: usize) -> Ordering {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::cache::Info;
 
 	fn image(phash: u64) -> Record {
 		let info = Info {
@@ -754,6 +782,34 @@ mod tests {
 		let groups = components(&entries, &records, &edge);
 		assert_eq!(groups[0].members[0].entry, 1);
 		assert_eq!(default_marks(&groups[0]), [false, true]);
+	}
+
+	#[test]
+	fn ranks_lossless_above_a_larger_lossy_file() {
+		let entry = |path: &str, size| Entry {
+			path: path.into(),
+			size,
+			mtime: 1,
+			kind: Kind::Image,
+		};
+		let entries = [entry("/q40.jpg", 900), entry("/page.png", 100)];
+		let mut records = [image(1), image(1)];
+		records[1].info.as_mut().unwrap().lossless = true;
+		let edge = [(0, 1, Link::Near, 1.0)];
+		let kept = |records: &[Record]| {
+			let g = components(&entries, records, &edge);
+			g[0].members[0].entry
+		};
+		assert_eq!(kept(&records), 1);
+		// But a colour picture isn't given up for a grey copy.
+		records[0].spread = 90;
+		assert_eq!(kept(&records), 0);
+		// A tinted page's JPEG can look a little more colourful than it.
+		(records[0].spread, records[1].spread) = (25, 21);
+		assert_eq!(kept(&records), 1);
+		// More pixels still win.
+		records[0].info.as_mut().unwrap().width = 200;
+		assert_eq!(kept(&records), 0);
 	}
 
 	#[test]
