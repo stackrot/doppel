@@ -270,7 +270,8 @@ fn main() -> Result<()> {
 		image: args.threshold,
 		frame: args.frame_threshold,
 	};
-	let groups = group::build(&entries, &records, device.as_ref(), &t)?;
+	let groups =
+		group::build(&entries, &records, &cache, device.as_ref(), &t)?;
 	if args.json {
 		return print_json(&entries, &records, &groups);
 	}

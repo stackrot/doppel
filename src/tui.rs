@@ -607,52 +607,79 @@ impl App<'_> {
 		let group = &self.groups[g];
 		// Fixed columns, eight gaps and two borders.
 		let path_width = (area.width as usize).saturating_sub(65);
-		let rows =
-			group.members
-				.iter()
-				.zip(&self.marks[g])
-				.enumerate()
-				.map(|(i, (m, &on))| {
-					let e = &self.entries[m.entry];
-					let info = self.records[m.entry]
-						.info
-						.clone()
-						.unwrap_or_default();
-					let mark =
-						if on {
-							Span::styled("trash", Style::new().fg(Color::Red).bold())
-						} else {
-							Span::styled("keep ", Style::new().fg(Color::Green))
-						};
-					let len = match e.kind {
-						Kind::Video => format!(
-							"{:.0}s",
-							info.duration
-						),
-						Kind::Image => String::new(),
+		let rows = group
+			.members
+			.iter()
+			.zip(&self.marks[g])
+			.enumerate()
+			.map(|(i, (m, &on))| {
+				let e = &self.entries[m.entry];
+				let info = self.records[m.entry]
+					.info
+					.clone()
+					.unwrap_or_default();
+				let mark = if on {
+					Span::styled(
+						"trash",
+						Style::new()
+							.fg(Color::Red)
+							.bold(),
+					)
+				} else {
+					Span::styled(
+						"keep ",
+						Style::new().fg(Color::Green),
+					)
+				};
+				let len = match e.kind {
+					Kind::Video => {
+						format!("{:.0}s", info.duration)
+					}
+					Kind::Image => String::new(),
+				};
+				let set = m.set.map_or(String::new(), |s| {
+					char::from(b'A' + (s % 26) as u8)
+						.to_string()
+				});
+				let path = e.path.to_string_lossy();
+				let path =
+					if info.damaged {
+						let warn = "damaged ";
+						Line::from(vec![
+								warn.red().bold(),
+								tail(&path, path_width.saturating_sub(warn.len())).into(),
+							])
+					} else {
+						tail(&path, path_width).into()
 					};
-					let set =
-						m.set.map_or(
-							String::new(),
-							|s| {
-								char::from(b'A' + (s % 26) as u8).to_string()
-							},
-						);
-					Row::new(vec![
+				Row::new(vec![
 					Cell::from(mark),
-					Cell::from(if i == 0 { "★" } else { "" }),
+					Cell::from(if i == 0 {
+						"★"
+					} else {
+						""
+					}),
 					Cell::from(Span::raw(set).cyan()),
 					Cell::from(Span::styled(
-						format!("{} {:.2}", m.link.label(), m.score),
-						Style::new().fg(link_colour(m.link)),
+						format!(
+							"{} {:.2}",
+							m.link.label(),
+							m.score
+						),
+						Style::new().fg(link_colour(
+							m.link,
+						)),
 					)),
-					Cell::from(format!("{}×{}", info.width, info.height)),
+					Cell::from(format!(
+						"{}×{}",
+						info.width, info.height
+					)),
 					Cell::from(len),
 					Cell::from(human(e.size)),
 					Cell::from(date(e.mtime)),
-					Cell::from(tail(&e.path.to_string_lossy(), path_width)),
+					Cell::from(path),
 				])
-				});
+			});
 		let widths = [
 			Constraint::Length(5),
 			Constraint::Length(1),

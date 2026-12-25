@@ -7,11 +7,15 @@ use std::io::{BufRead, Cursor};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use half::f16;
+use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::metadata::Orientation;
-use image::{DynamicImage, RgbImage};
+use image::{
+	AnimationDecoder, DynamicImage, Frames, GrayImage, ImageError,
+	ImageFormat, RgbImage,
+};
 
 use crate::model::{GRID, PATCH, PATCH_LEN, SIDE, TOKENS};
 
@@ -21,6 +25,22 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 const SHORT: u32 = 256;
 /// Luma standard deviation below which a frame is treated as blank.
 const FLAT: f32 = 6.0;
+/// Moments an animation is sampled at, spread evenly over its length.
+pub const MOMENTS: usize = 8;
+/// What transparent pixels are laid over: black and white both show on it.
+const BACKDROP: u32 = 128;
+/// Side of the greyscale copies `difference` compares.
+const DETAIL: u32 = 1024;
+/// Side of the blocks it averages over.
+const BLOCK: usize = 8;
+/// How far, in pixels, `difference` lines blocks up.
+const SHIFT: isize = 2;
+/// Luma variance below which detail in a block counts for little, so noise in
+/// a plain area isn't taken for a change.
+const FAINT: f32 = 200.0;
+/// Largest difference in luma or chroma between tiny copies, which tell a
+/// photo from its brightened or black and white version.
+const TINT: f32 = 16.0;
 
 /// One model input: TOKENS x PATCH_LEN normalised patch rows.
 pub struct Sample {
@@ -29,10 +49,36 @@ pub struct Sample {
 }
 
 pub struct Decoded {
-	pub sample: Sample,
+	/// One for a still; for an animation, its moments that aren't flat.
+	pub samples: Vec<Sample>,
 	pub phash: u64,
 	pub width: u32,
 	pub height: u32,
+	pub frames: u32,
+	/// Seconds an animation runs for, 0 for a still.
+	pub duration: f64,
+	pub damaged: bool,
+}
+
+/// A picture file's frames, at no less than a requested size.
+struct Loaded {
+	/// The picture, or an animation's MOMENTS.
+	frames: Vec<RgbImage>,
+	count: u32,
+	duration: f64,
+	/// Some of the picture could not be read.
+	damaged: bool,
+}
+
+impl Loaded {
+	fn still(img: RgbImage, damaged: bool) -> Self {
+		Self {
+			frames: vec![img],
+			count: 1,
+			duration: 0.0,
+			damaged,
+		}
+	}
 }
 
 thread_local! {
@@ -50,35 +96,196 @@ fn resize(src: &RgbImage, w: u32, h: u32, opts: &ResizeOptions) -> RgbImage {
 /// Decodes an image file and prepares it for the model and pHash.
 pub fn image(path: &Path) -> Result<Decoded> {
 	let bytes = std::fs::read(path)?;
-	let (rgb, oriented) = load(path, &bytes, SHORT)?;
+	let (img, turn) = load(path, &bytes, SHORT)?;
 	let (mut width, mut height) =
-		full_size(&bytes).unwrap_or(rgb.dimensions());
-	let mut img = DynamicImage::ImageRgb8(rgb);
-	if let Some(o) = orientation(&bytes).filter(|_| !oriented) {
-		img.apply_orientation(o);
-		if transposes(o) {
-			(width, height) = (height, width);
-		}
+		full_size(&bytes).unwrap_or(img.frames[0].dimensions());
+	if turn.is_some_and(transposes) {
+		(width, height) = (height, width);
 	}
-	let rgb = img.into_rgb8();
-	let r = content(&rgb);
+	let regions: Vec<Region> = img.frames.iter().map(content).collect();
+	let mut samples: Vec<Sample> = img
+		.frames
+		.iter()
+		.zip(&regions)
+		.map(|(f, r)| sample_in(f, r))
+		.collect();
+	// An animation often opens on a blank frame, which says nothing.
+	let main = samples.iter().position(|s| !s.flat).unwrap_or(0);
+	let phash = phash(&img.frames[main], &regions[main]);
+	if samples.iter().any(|s| !s.flat) {
+		samples.retain(|s| !s.flat);
+	} else {
+		samples.truncate(1);
+	}
 	Ok(Decoded {
-		phash: phash(&rgb, &r),
-		sample: sample_in(&rgb, &r),
+		samples,
+		phash,
 		width,
 		height,
+		frames: img.count,
+		duration: img.duration,
+		damaged: img.damaged,
 	})
 }
 
 /// Decodes for display, bounded to roughly `short` pixels on the short side.
+/// Animations show the middle of their run.
 pub fn preview(path: &Path, short: u32) -> Result<DynamicImage> {
 	let bytes = std::fs::read(path)?;
-	let (rgb, oriented) = load(path, &bytes, short)?;
-	let mut img = DynamicImage::ImageRgb8(rgb);
-	if let Some(o) = orientation(&bytes).filter(|_| !oriented) {
-		img.apply_orientation(o);
+	let (mut img, _) = load(path, &bytes, short)?;
+	let mid = img.frames.len() / 2;
+	Ok(DynamicImage::ImageRgb8(img.frames.swap_remove(mid)))
+}
+
+/// What `difference` compares of one picture.
+pub struct Detail {
+	/// Reduced to at most DETAIL on each side.
+	luma: GrayImage,
+	/// Luma, blue and red chroma of a THUMB x THUMB copy.
+	tint: Vec<[f32; 3]>,
+}
+
+/// The `Detail` of a picture, or of each of an animation's moments.
+pub fn details(path: &Path) -> Result<Vec<Detail>> {
+	let bytes = std::fs::read(path)?;
+	let (img, _) = load(path, &bytes, DETAIL)?;
+	Ok(img.frames.into_iter().map(detail).collect())
+}
+
+pub fn detail(img: RgbImage) -> Detail {
+	let split = |p: &[u8; 3]| {
+		let y = luma(p);
+		[y, 0.564 * (p[2] as f32 - y), 0.713 * (p[0] as f32 - y)]
+	};
+	let small = tiny(&img);
+	let tint = small.as_raw().as_chunks::<3>().0;
+	let tint = tint.iter().map(split).collect();
+	let (w, h) = img.dimensions();
+	let grey = DynamicImage::ImageRgb8(img).into_luma8();
+	Detail {
+		luma: scale(&grey, w.min(DETAIL), h.min(DETAIL)),
+		tint,
 	}
-	Ok(img)
+}
+
+fn scale(img: &GrayImage, w: u32, h: u32) -> GrayImage {
+	if img.dimensions() == (w, h) {
+		return img.clone();
+	}
+	let opts = ResizeOptions::new()
+		.resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+	let mut out = GrayImage::new(w, h);
+	RESIZER.with_borrow_mut(|r| r.resize(img, &mut out, &opts).unwrap());
+	out
+}
+
+/// How much two `details` differ where they differ most, from 0 to about 2.
+/// Copies differ a little everywhere; two documents on one letterhead, or
+/// one form with another date, differ a lot in a few places. Infinite when
+/// the colours are not the same.
+pub fn difference(a: &[Detail], b: &[Detail]) -> f32 {
+	if a.len() != b.len() {
+		return f32::INFINITY;
+	}
+	a.iter().zip(b)
+		.map(|(a, b)| differ(a, b))
+		.fold(0.0, f32::max)
+}
+
+fn differ(a: &Detail, b: &Detail) -> f32 {
+	let tinted = |(a, b): (&[f32; 3], &[f32; 3])| {
+		(0..3).any(|c| (a[c] - b[c]).abs() > TINT)
+	};
+	if a.tint.iter().zip(&b.tint).any(tinted) {
+		return f32::INFINITY;
+	}
+	// Detail only one of them has the pixels for proves nothing, so both
+	// lose it first.
+	let w = a.luma.width().min(b.luma.width());
+	let h = a.luma.height().min(b.luma.height());
+	let level = |img| soften(&scale(&scale(img, w, h), DETAIL, DETAIL));
+	worst_block(&level(&a.luma), &level(&b.luma))
+}
+
+/// 3 x 3 box blur, so resampling and compression noise count for less.
+fn soften(img: &GrayImage) -> Vec<f32> {
+	const N: usize = DETAIL as usize;
+	let px = img.as_raw();
+	let at = |x: usize, y: usize| px[y * N + x] as f32;
+	let mut out = Vec::with_capacity(px.len());
+	for y in 0..N {
+		let (up, down) = (y.saturating_sub(1), (y + 1).min(N - 1));
+		for x in 0..N {
+			let (left, right) =
+				(x.saturating_sub(1), (x + 1).min(N - 1));
+			let sum: f32 = [up, y, down]
+				.iter()
+				.map(|&y| at(left, y) + at(x, y) + at(right, y))
+				.sum();
+			out.push(sum / 9.0);
+		}
+	}
+	out
+}
+
+/// The largest `block` anywhere, each lined up to within SHIFT pixels first:
+/// ffmpeg drops the last row or column of odd-sized HEICs.
+fn worst_block(a: &[f32], b: &[f32]) -> f32 {
+	const N: usize = DETAIL as usize;
+	let mut worst = 0f32;
+	for y in (0..N).step_by(BLOCK) {
+		for x in (0..N).step_by(BLOCK) {
+			let best = block(a, b, (x, y), (0, 0));
+			if best > worst {
+				worst = worst.max(lined_up(a, b, (x, y), best));
+			}
+		}
+	}
+	worst
+}
+
+fn lined_up(a: &[f32], b: &[f32], at: (usize, usize), unmoved: f32) -> f32 {
+	let mut best = unmoved;
+	for dy in -SHIFT..=SHIFT {
+		for dx in -SHIFT..=SHIFT {
+			best = best.min(block(a, b, at, (dx, dy)));
+		}
+	}
+	best
+}
+
+/// How unlike the block of `a` at `at` is to that of `b` moved by `shift`:
+/// the variance of their difference as a share of the detail in them. Where
+/// there is detail, compression and resizing keep its shape, but other text
+/// does not.
+fn block(
+	a: &[f32],
+	b: &[f32],
+	at: (usize, usize),
+	shift: (isize, isize),
+) -> f32 {
+	const N: usize = DETAIL as usize;
+	const AREA: f32 = (BLOCK * BLOCK) as f32;
+	let moved = |v: usize, d: isize| v.saturating_add_signed(d).min(N - 1);
+	let (mut sa, mut sb, mut saa, mut sbb) = (0.0, 0.0, 0.0, 0.0);
+	let (mut sd, mut sdd) = (0.0, 0.0);
+	for y in at.1..at.1 + BLOCK {
+		let row = moved(y, shift.1) * N;
+		for x in at.0..at.0 + BLOCK {
+			let p = a[y * N + x];
+			let q = b[row + moved(x, shift.0)];
+			sa += p;
+			sb += q;
+			saa += p * p;
+			sbb += q * q;
+			sd += p - q;
+			sdd += (p - q) * (p - q);
+		}
+	}
+	let var = |sum: f32, squares: f32| {
+		(squares / AREA - (sum / AREA) * (sum / AREA)).max(0.0)
+	};
+	var(sd, sdd) / (var(sa, saa) + var(sb, sbb) + FAINT)
 }
 
 fn transposes(o: Orientation) -> bool {
@@ -91,19 +298,157 @@ fn transposes(o: Orientation) -> bool {
 	)
 }
 
-/// Returns the decoded image, possibly DCT-downscaled to no less than
-/// `short` on its short side, and whether it is already upright. ffmpeg
+/// Returns the picture upright, possibly DCT-downscaled to no less than
+/// `short` on its short side, and the EXIF turn applied to it. ffmpeg
 /// applies HEIF's own rotation, which supersedes any EXIF tag.
-fn load(path: &Path, bytes: &[u8], short: u32) -> Result<(RgbImage, bool)> {
-	if bytes.starts_with(&[0xff, 0xd8])
-		&& let Ok(img) = jpeg(bytes, short)
-	{
+fn load(
+	path: &Path,
+	bytes: &[u8],
+	short: u32,
+) -> Result<(Loaded, Option<Orientation>)> {
+	let (mut img, oriented) = decode(path, bytes, short)?;
+	let turn = orientation(bytes).filter(|_| !oriented);
+	if let Some(o) = turn {
+		for f in &mut img.frames {
+			let rgb = std::mem::take(f);
+			let mut rgb = DynamicImage::ImageRgb8(rgb);
+			rgb.apply_orientation(o);
+			*f = rgb.into_rgb8();
+		}
+	}
+	Ok((img, turn))
+}
+
+/// The stored picture, and whether it is already upright.
+fn decode(path: &Path, bytes: &[u8], short: u32) -> Result<(Loaded, bool)> {
+	let mut damaged = false;
+	if bytes.starts_with(&[0xff, 0xd8]) {
+		// Nothing is missing if only the end marker is.
+		let img = jpeg(bytes, short).or_else(|e| {
+			jpeg(&[bytes, &[0xff, 0xd9]].concat(), short)
+				.map_err(|_| e)
+		});
+		match img {
+			Ok(img) => {
+				return Ok((Loaded::still(img, false), false));
+			}
+			Err(e) => damaged = incomplete(&e),
+		}
+	}
+	let closed;
+	let mut bytes = bytes;
+	if bytes.starts_with(b"GIF8") && !bytes.ends_with(b";") {
+		// Likewise a GIF's trailer.
+		closed = [bytes, b";"].concat();
+		bytes = &closed;
+	}
+	if let Some(img) = animation(bytes) {
 		return Ok((img, false));
 	}
 	match image::load_from_memory(bytes) {
-		Ok(img) => Ok((img.into_rgb8(), false)),
-		Err(_) => Ok((ffmpeg_still(path)?, true)),
+		Ok(img) => Ok((Loaded::still(opaque(img), damaged), false)),
+		Err(e) => {
+			// Not merely a format the crate lacks: ffmpeg fills in
+			// whatever is missing without complaint.
+			damaged |= matches!(
+				e,
+				ImageError::Decoding(_)
+					| ImageError::IoError(_)
+			);
+			let img = ffmpeg_still(path)?;
+			Ok((Loaded::still(img, damaged), true))
+		}
 	}
+}
+
+/// Whether libjpeg-turbo's complaint means part of the picture is gone. It
+/// also objects to stray bytes that some cameras write and nobody misses.
+fn incomplete(e: &anyhow::Error) -> bool {
+	let msg = e.to_string();
+	(msg.contains("Premature end") || msg.contains("Corrupt JPEG"))
+		&& !msg.contains("extraneous bytes")
+}
+
+fn opaque(img: DynamicImage) -> RgbImage {
+	if !img.color().has_alpha() {
+		return img.into_rgb8();
+	}
+	let rgba = img.into_rgba8();
+	let mut out = RgbImage::new(rgba.width(), rgba.height());
+	for (to, from) in out.pixels_mut().zip(rgba.pixels()) {
+		let a = from[3] as u32;
+		for c in 0..3 {
+			let v = from[c] as u32 * a + BACKDROP * (255 - a);
+			to[c] = ((v + 127) / 255) as u8;
+		}
+	}
+	out
+}
+
+/// The frames of a GIF, or of an animated WebP or PNG.
+fn animated(bytes: &[u8]) -> Option<Frames<'_>> {
+	let r = Cursor::new(bytes);
+	match image::guess_format(bytes).ok()? {
+		ImageFormat::Gif => {
+			Some(GifDecoder::new(r).ok()?.into_frames())
+		}
+		ImageFormat::WebP => {
+			let d = WebPDecoder::new(r).ok()?;
+			d.has_animation().then(|| d.into_frames())
+		}
+		ImageFormat::Png => {
+			let d = PngDecoder::new(r).ok()?;
+			if !d.is_apng().ok()? {
+				return None;
+			}
+			Some(d.apng().ok()?.into_frames())
+		}
+		_ => None,
+	}
+}
+
+/// Samples an animation at MOMENTS. `None` for stills, and for anything
+/// whose first frame won't decode.
+fn animation(bytes: &[u8]) -> Option<Loaded> {
+	let mut damaged = false;
+	let mut clock = 0.0;
+	let mut ends = Vec::new();
+	for f in animated(bytes)? {
+		let Ok(f) = f else {
+			damaged = true;
+			break;
+		};
+		let (num, den) = f.delay().numer_denom_ms();
+		let ms = num as f64 / den.max(1) as f64;
+		// Players show frames with no delay for 100 ms.
+		clock += if ms > 0.0 { ms / 1000.0 } else { 0.1 };
+		ends.push(clock);
+	}
+	if ends.len() < 2 {
+		let first = animated(bytes)?.next()?.ok()?;
+		let img = opaque(first.into_buffer().into());
+		return Some(Loaded::still(img, damaged));
+	}
+	let picks: Vec<usize> = (0..MOMENTS)
+		.map(|k| {
+			let at = (k as f64 + 0.5) / MOMENTS as f64 * clock;
+			ends.partition_point(|&e| e <= at).min(ends.len() - 1)
+		})
+		.collect();
+	let mut frames = Vec::with_capacity(MOMENTS);
+	for (i, f) in animated(bytes)?.take(ends.len()).enumerate() {
+		let shown = picks.iter().filter(|&&p| p == i).count();
+		if shown > 0 {
+			let img = opaque(f.ok()?.into_buffer().into());
+			frames.extend(std::iter::repeat_n(img, shown));
+		}
+	}
+	Some(Loaded {
+		frames,
+		count: ends.len() as u32,
+		duration: clock,
+		damaged,
+	})
 }
 
 /// The largest libjpeg-turbo DCT scaling that keeps the short side at or
@@ -170,9 +515,11 @@ fn ffmpeg_still(path: &Path) -> Result<RgbImage> {
 			"-f",
 			"image2pipe",
 			"-pix_fmt",
-			"rgb24",
+			"rgba",
+			"-compression_level",
+			"1",
 			"-c:v",
-			"ppm",
+			"png",
 			"-",
 		])
 		.stdin(Stdio::null())
@@ -182,7 +529,12 @@ fn ffmpeg_still(path: &Path) -> Result<RgbImage> {
 	if !out.status.success() {
 		bail!("ffmpeg could not decode");
 	}
-	read_ppm(&mut Cursor::new(out.stdout))?.context("ffmpeg gave no frame")
+	let img = image::load_from_memory_with_format(
+		&out.stdout,
+		ImageFormat::Png,
+	)
+	.map_err(|e| anyhow!("ffmpeg gave no frame: {e}"))?;
+	Ok(opaque(img))
 }
 
 /// Reads one binary PPM (P6) frame; `None` at a clean end of stream.
@@ -290,9 +642,27 @@ fn content(img: &RgbImage) -> Region {
 	}
 }
 
-/// Model input for a decoded picture or video frame.
+/// Model input for a decoded video frame.
 pub fn sample(img: &RgbImage) -> Sample {
 	sample_in(img, &content(img))
+}
+
+/// Side of a `thumb`.
+const THUMB: usize = 32;
+/// Bytes in one.
+pub const THUMB_LEN: usize = THUMB * THUMB;
+
+fn tiny(img: &RgbImage) -> RgbImage {
+	let opts = ResizeOptions::new()
+		.resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+	resize(img, THUMB as u32, THUMB as u32, &opts)
+}
+
+/// A tiny greyscale copy of a whole video frame.
+pub fn thumb(img: &RgbImage) -> Vec<u8> {
+	let small = tiny(img);
+	let px = small.as_raw().as_chunks::<3>().0;
+	px.iter().map(|p| luma(p).round() as u8).collect()
 }
 
 /// Centre square covering SIDE/SHORT of the region's short side, resampled

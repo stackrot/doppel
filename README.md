@@ -92,11 +92,13 @@ are listed at the end and tried again next time.
 | `q` | Quit |
 
 The suggested keeper is listed first with a star. In exact and near groups
-it is the best file (most pixels, then longest, highest bitrate, largest,
-oldest) and everything else starts marked. In similar groups it is the file
-the others were matched against, usually the original, and only spare
-copies of byte-identical files start marked; those share a letter in the
-`≡` column.
+it is the best file (undamaged, then most pixels, longest, highest bitrate,
+largest, oldest) and everything else starts marked. In similar groups it is
+the file the others were matched against, usually the original, and only
+spare copies of byte-identical files start marked; those share a letter in
+the `≡` column. Images and videos with part of their data missing are
+labelled `damaged`.
+
 Files go to the freedesktop Trash, so you can restore them. doppel will not
 empty a group completely. It also checks the disk first, and leaves any
 marked file that has changed since the scan, or whose kept copy has been
@@ -122,9 +124,20 @@ too concerned with what a photo shows, so two different photos of zebras can
 score like an edited copy. doppel then whitens the descriptors against your
 library's own statistics, blended with a prior computed from 45,000 COCO
 photos. In a folder of a thousand screenshots of one desktop, that stops the
-shared desktop from making every screenshot match. A perceptual hash
-confirms near copies that the model alone rates lower, such as heavy
-downscales.
+shared desktop from making every screenshot match.
+
+A match only counts as near, and so starts out marked, after a stricter
+check. Images need an agreeing perceptual hash, similar colours, and the
+same detail in every small block of a copy up to 1024 pixels across. That
+separates most invoices, forms and screenshots that share a layout, down to
+a changed date. A change can still go unseen when its text is too small to
+read at that size, or when one copy is a thumbnail. Animations are compared
+at eight moments and must run for the same time. Videos need the same length
+and matching thumbnails of every sampled frame. If little moves in them, as
+with a fixed camera or a screen recording, eight full-size frames must match
+too, but anything brief or small between those can be missed. Blank pictures
+are never near copies of each other. Copies that fail the check are still
+grouped, as similar.
 
 Two videos match when most sampled frames of the shorter one have a close
 frame in the other.
@@ -138,7 +151,7 @@ from merging into one huge group.
 These figures come from a synthetic test corpus, not real photo libraries:
 72,340 images (45,670 COCO photos plus edited copies of 6,000 of them) and
 94 videos cut from Blender open movies, 13 GB in total. On a Ryzen 7 9700X
-with an RX 7800 XT, the first run took 185 seconds and a repeat run took 4.
+with an RX 7800 XT, the first run took 246 seconds and a repeat run took 17.
 
 | | Precision | Recall | Near-copy recall |
 | --- | --- | --- | --- |

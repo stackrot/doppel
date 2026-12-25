@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Bump when the model or preprocessing changes so stale embeddings are
 /// recomputed.
-const EMBED_TAG: &str = "dinov2-base/224/255p/gem4/v3";
+const EMBED_TAG: &str = "dinov2-base/224/255p/gem4/v4";
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Info {
@@ -22,6 +22,10 @@ pub struct Info {
 	pub duration: f64,
 	pub codec: String,
 	pub bitrate: u64,
+	/// Frames in an image file: 1 unless it is animated. 0 for videos.
+	pub frames: u32,
+	/// Part of the picture or footage is missing or unreadable.
+	pub damaged: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -31,9 +35,15 @@ pub struct Record {
 	pub hash: Option<[u8; 32]>,
 	pub phash: Option<u64>,
 	pub info: Option<Info>,
-	/// One DIM-wide row per image, or per usable video frame. `Some` with
+	/// One DIM-wide row per image, or per usable frame of an animation or
+	/// video. `Some` with
 	/// no rows means analysed but nothing usable (e.g. an all-black video).
 	pub embed: Option<Vec<f16>>,
+	/// An image with next to no detail, which looks like any other.
+	pub flat: bool,
+	/// Every sampled frame of a video in miniature, back to back. Held
+	/// only until the cache has them.
+	pub thumbs: Option<Vec<u8>>,
 	/// Could not be decoded this run. Not cached, so the next one retries.
 	pub failed: bool,
 }
@@ -60,6 +70,23 @@ fn key(path: &Path) -> &[u8] {
 	path.as_os_str().as_bytes()
 }
 
+/// Adds the columns that caches from older versions lack.
+fn upgrade(conn: &Connection) -> Result<()> {
+	for (name, kind) in [
+		("frames", "INTEGER NOT NULL DEFAULT 0"),
+		("damaged", "INTEGER NOT NULL DEFAULT 0"),
+		("flat", "INTEGER NOT NULL DEFAULT 0"),
+		("thumbs", "BLOB"),
+	] {
+		if !conn.column_exists(None, "files", name)? {
+			conn.execute_batch(&format!(
+				"ALTER TABLE files ADD COLUMN {name} {kind}"
+			))?;
+		}
+	}
+	Ok(())
+}
+
 impl Cache {
 	pub fn open(path: &Path) -> Result<Self> {
 		if let Some(dir) = path.parent() {
@@ -79,8 +106,15 @@ impl Cache {
 				width INTEGER, height INTEGER, duration REAL,
 				codec TEXT, bitrate INTEGER,
 				embed BLOB,
-				failed INTEGER NOT NULL DEFAULT 0);",
+				frames INTEGER NOT NULL DEFAULT 0,
+				damaged INTEGER NOT NULL DEFAULT 0,
+				flat INTEGER NOT NULL DEFAULT 0,
+				thumbs BLOB);
+			CREATE TABLE IF NOT EXISTS pairs (
+				pair BLOB PRIMARY KEY, diff REAL NOT NULL)
+				WITHOUT ROWID;",
 		)?;
+		upgrade(&conn)?;
 		let tag: Option<String> = conn
 			.query_row(
 				"SELECT value FROM meta WHERE key = 'embed'",
@@ -89,7 +123,10 @@ impl Cache {
 			)
 			.optional()?;
 		if tag.as_deref() != Some(EMBED_TAG) {
-			conn.execute_batch("UPDATE files SET embed = NULL;")?;
+			conn.execute_batch(
+				"UPDATE files SET embed = NULL, thumbs = NULL;
+				DELETE FROM pairs;",
+			)?;
 			conn.execute(
 				"INSERT OR REPLACE INTO meta VALUES ('embed', ?1)",
 				[EMBED_TAG],
@@ -99,7 +136,7 @@ impl Cache {
 	}
 
 	/// Rows for files under `roots`, with their embeddings only when
-	/// `embeds` is set.
+	/// `embeds` is set. Thumbnails are left out; see `thumbs`.
 	pub fn load(
 		&self,
 		roots: &[PathBuf],
@@ -108,7 +145,8 @@ impl Cache {
 		let embed = if embeds { "embed" } else { "NULL" };
 		let mut stmt = self.conn.prepare(&format!(
 			"SELECT path, size, mtime, hash, phash, width, height,
-				duration, codec, bitrate, {embed}
+				duration, codec, bitrate, {embed}, frames,
+				damaged, flat
 			FROM files WHERE path = ?1 OR path > ?2 AND path < ?3",
 		))?;
 		let mut out = HashMap::new();
@@ -129,8 +167,8 @@ impl Cache {
 		Ok(out)
 	}
 
-	/// Saves rows, keeping the embedding already stored for a file that is
-	/// unchanged but was loaded without it.
+	/// Saves rows, keeping the embedding and thumbnails already stored for
+	/// a file that is unchanged but was loaded without them.
 	pub fn store<'a>(
 		&mut self,
 		items: impl IntoIterator<Item = (&'a Path, &'a Record)>,
@@ -140,9 +178,9 @@ impl Cache {
 			let mut stmt = tx.prepare_cached(
 				"INSERT INTO files (path, size, mtime, hash, phash,
 					width, height, duration, codec, bitrate,
-					embed)
+					embed, frames, damaged, flat, thumbs)
 				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-					?11)
+					?11, ?12, ?13, ?14, ?15)
 				ON CONFLICT (path) DO UPDATE SET
 					hash = excluded.hash,
 					phash = excluded.phash,
@@ -151,10 +189,17 @@ impl Cache {
 					duration = excluded.duration,
 					codec = excluded.codec,
 					bitrate = excluded.bitrate,
+					frames = excluded.frames,
+					damaged = excluded.damaged,
+					flat = excluded.flat,
 					embed = iif(size = excluded.size
 						AND mtime = excluded.mtime,
 						ifnull(excluded.embed, embed),
 						excluded.embed),
+					thumbs = iif(size = excluded.size
+						AND mtime = excluded.mtime,
+						ifnull(excluded.thumbs, thumbs),
+						excluded.thumbs),
 					size = excluded.size,
 					mtime = excluded.mtime",
 			)?;
@@ -178,6 +223,10 @@ impl Cache {
 					info.map(|i| i.codec.as_str()),
 					info.map(|i| i.bitrate as i64),
 					embed,
+					info.map_or(0, |i| i.frames),
+					info.is_some_and(|i| i.damaged),
+					r.flat,
+					r.thumbs,
 				])?;
 			}
 		}
@@ -201,6 +250,38 @@ impl Cache {
 		tx.commit()?;
 		Ok(())
 	}
+
+	/// The thumbnails stored for a video.
+	pub fn thumbs(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+		let mut stmt = self.conn.prepare_cached(
+			"SELECT thumbs FROM files WHERE path = ?1",
+		)?;
+		let row =
+			stmt.query_row([key(path)], |r| r.get(0)).optional()?;
+		Ok(row.flatten())
+	}
+
+	/// A picture comparison stored by `put_diffs`.
+	pub fn diff(&self, pair: &[u8; 32]) -> Result<Option<f32>> {
+		let mut stmt = self.conn.prepare_cached(
+			"SELECT diff FROM pairs WHERE pair = ?1",
+		)?;
+		Ok(stmt.query_row([pair], |r| r.get(0)).optional()?)
+	}
+
+	pub fn put_diffs(&self, diffs: &[([u8; 32], f32)]) -> Result<()> {
+		let tx = self.conn.unchecked_transaction()?;
+		{
+			let mut stmt = tx.prepare(
+				"INSERT OR REPLACE INTO pairs VALUES (?1, ?2)",
+			)?;
+			for (pair, diff) in diffs {
+				stmt.execute(params![pair, diff])?;
+			}
+		}
+		tx.commit()?;
+		Ok(())
+	}
 }
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
@@ -215,6 +296,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
 			duration: r.get(7)?,
 			codec: r.get(8)?,
 			bitrate: r.get::<_, i64>(9)? as u64,
+			frames: r.get(11)?,
+			damaged: r.get(12)?,
 		}),
 		None => None,
 	};
@@ -231,6 +314,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
 				.map(|v| f16::from_le_bytes(*v))
 				.collect()
 		}),
+		flat: r.get(13)?,
+		thumbs: None,
 		failed: false,
 	};
 	Ok((PathBuf::from(OsStr::from_bytes(&path)), rec))

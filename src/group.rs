@@ -2,16 +2,22 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt;
 
 use anyhow::Result;
 use burn_tensor::Device;
 use half::f16;
+use indicatif::MultiProgress;
+use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::cache::Record;
+use crate::analyse;
+use crate::cache::{Cache, Record};
+use crate::decode::{self, Detail};
 use crate::model::DIM;
 use crate::scan::{Entry, Kind};
 use crate::similar;
+use crate::video;
 
 /// Ordered strongest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -62,10 +68,16 @@ const PHASH_FLOOR: f32 = 0.45;
 /// Fraction of the shorter video's frames that must appear in the other.
 const MIN_COVER: f32 = 0.5;
 const NEAR_COVER: f32 = 0.8;
-
+/// Largest `decode::difference` between two saves of one picture.
+pub const NEAR_DIFF: f32 = 0.25;
+/// Largest difference in any pixel between two copies of a video frame's
+/// thumbnail.
+const NEAR_THUMB: u8 = 16;
 /// Cosine between consecutive frames' raw descriptors at or above which
 /// nothing has happened in between.
 const SAME_SHOT: f32 = 0.98;
+/// Picture pairs decoded at a time.
+const CHUNK: usize = 128;
 
 type Edge = (usize, usize, Link, f32);
 
@@ -79,13 +91,18 @@ pub struct Thresholds {
 pub fn build(
 	entries: &[Entry],
 	records: &[Record],
+	cache: &Cache,
 	device: Option<&Device>,
 	t: &Thresholds,
 ) -> Result<Vec<Group>> {
 	let mut edges = exact_edges(records);
 	if let Some(dev) = device {
-		edges.extend(image_edges(dev, entries, records, t.image)?);
-		edges.extend(video_edges(dev, entries, records, t.frame)?);
+		edges.extend(image_edges(
+			dev, entries, records, cache, t.image,
+		)?);
+		edges.extend(video_edges(
+			dev, entries, records, cache, t.frame,
+		)?);
 	}
 	Ok(components(entries, records, &edges))
 }
@@ -128,42 +145,173 @@ fn embedded(
 	(ids, vecs, owners)
 }
 
+/// The similarity at least half of `rows` reach, given the best match of
+/// those that have one. For stills, one row each, simply their similarity.
+fn typical(sims: &mut [f32], rows: usize) -> f32 {
+	sims.sort_by(|a, b| b.total_cmp(a));
+	sims.get(rows.div_ceil(2) - 1).copied().unwrap_or(0.0)
+}
+
 fn image_edges(
 	dev: &Device,
 	entries: &[Entry],
 	records: &[Record],
+	cache: &Cache,
 	threshold: f32,
 ) -> Result<Vec<Edge>> {
 	let (ids, vecs, owners) = embedded(entries, records, Kind::Image);
 	let floor = threshold.min(PHASH_FLOOR);
 	let hits =
 		similar::search(dev, &vecs, &vecs, &owners, NEIGHBOURS, floor)?;
-	let mut best: HashMap<(usize, usize), f32> = HashMap::new();
+	// Best match per row and other image: animations have several rows.
+	let mut rows: HashMap<(usize, u32), f32> = HashMap::new();
 	for h in hits {
-		let (a, b) = (ids[h.row], ids[h.col]);
-		let key = (a.min(b), a.max(b));
-		let s = best.entry(key).or_insert(h.sim);
+		let s = rows.entry((h.row, owners[h.col])).or_insert(h.sim);
 		*s = s.max(h.sim);
 	}
+	let mut sims: HashMap<(usize, usize), Vec<f32>> = HashMap::new();
+	for ((row, other), sim) in rows {
+		let key = (ids[owners[row] as usize], ids[other as usize]);
+		sims.entry(key).or_default().push(sim);
+	}
+	let mut best: HashMap<(usize, usize), f32> = HashMap::new();
+	for ((a, b), mut s) in sims {
+		let n = records[a].embed.as_ref().map_or(1, |e| e.len() / DIM);
+		let sim = typical(&mut s, n);
+		let s = best.entry((a.min(b), a.max(b))).or_insert(sim);
+		*s = s.max(sim);
+	}
+	let maybe: Vec<(usize, usize)> = best
+		.iter()
+		.filter(|&(&(a, b), &sim)| {
+			sim >= floor && maybe_near(&records[a], &records[b])
+		})
+		.map(|(&pair, _)| pair)
+		.collect();
+	let near = same_picture(entries, records, cache, &maybe)?;
+	let maybe: HashSet<(usize, usize)> = maybe.into_iter().collect();
 	// Heavy downscales or blur lower the embedding similarity of what is
-	// plainly the same picture; an agreeing pHash vouches for those.
+	// plainly the same picture; an agreeing pHash vouches for those, and
+	// matching detail for their being near.
 	Ok(best.into_iter()
 		.filter_map(|((a, b), sim)| {
-			let near = match (records[a].phash, records[b].phash) {
-				(Some(x), Some(y)) => {
-					(x ^ y).count_ones() <= NEAR_PHASH
-				}
-				_ => false,
-			};
-			match (near, sim >= threshold) {
-				(true, _) => Some((a, b, Link::Near, sim)),
-				(false, true) => {
-					Some((a, b, Link::Similar, sim))
-				}
-				(false, false) => None,
+			if near.contains(&(a, b)) {
+				Some((a, b, Link::Near, sim))
+			} else if sim >= threshold || maybe.contains(&(a, b)) {
+				Some((a, b, Link::Similar, sim))
+			} else {
+				None
 			}
 		})
 		.collect())
+}
+
+/// Whether two images could be saves of one picture, going by what the
+/// records hold. A pHash only sees the rough layout, so forms and letters
+/// agree on it; `same_picture` settles those.
+fn maybe_near(a: &Record, b: &Record) -> bool {
+	let (Some(x), Some(y)) = (a.phash, b.phash) else {
+		return false;
+	};
+	let animated =
+		|r: &Record| r.info.as_ref().is_some_and(|i| i.frames > 1);
+	(x ^ y).count_ones() <= NEAR_PHASH
+		// Blank pictures are alike whatever they were meant to show.
+		&& !(a.flat && b.flat)
+		&& animated(a) == animated(b)
+		&& same_length(a, b, 0.1)
+		// Byte-identical files are linked already.
+		&& (a.hash.is_none() || a.hash != b.hash)
+}
+
+/// The pairs whose pictures, or moments, also agree in detail. Decodes each file again,
+/// so the outcome is cached.
+fn same_picture(
+	entries: &[Entry],
+	records: &[Record],
+	cache: &Cache,
+	pairs: &[(usize, usize)],
+) -> Result<HashSet<(usize, usize)>> {
+	let mut near = HashSet::new();
+	let mut todo = Vec::new();
+	for &(a, b) in pairs {
+		let key = pair_key(&entries[a], &entries[b]);
+		match cache.diff(&key)? {
+			Some(d) if d <= NEAR_DIFF => {
+				near.insert((a, b));
+			}
+			Some(_) => {}
+			None => todo.push((a, b, key)),
+		}
+	}
+	if todo.is_empty() {
+		return Ok(near);
+	}
+	// Keeps an image's pairs together, so few are decoded twice.
+	let mut parent: Vec<usize> = (0..entries.len()).collect();
+	for &(a, b, _) in &todo {
+		let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+		parent[ra] = rb;
+	}
+	todo.sort_by_key(|&(a, b, _)| (find(&mut parent, a), a, b));
+	let mp = MultiProgress::new();
+	let bar = analyse::bar(&mp, "compare", todo.len());
+	let mut saving = true;
+	for chunk in todo.chunks(CHUNK) {
+		let files: HashSet<usize> =
+			chunk.iter().flat_map(|&(a, b, _)| [a, b]).collect();
+		let details: HashMap<usize, Vec<Detail>> = files
+			.into_par_iter()
+			.filter_map(|i| {
+				let d = details(&entries[i], &records[i]);
+				Some((i, d.ok()?))
+			})
+			.collect();
+		let diffs: Vec<Option<f32>> = chunk
+			.par_iter()
+			.map(|(a, b, _)| {
+				let (a, b) = (details.get(a)?, details.get(b)?);
+				Some(decode::difference(a, b))
+			})
+			.collect();
+		let mut known = Vec::new();
+		for (&(a, b, key), diff) in chunk.iter().zip(diffs) {
+			let Some(diff) = diff else {
+				continue;
+			};
+			known.push((key, diff));
+			if diff <= NEAR_DIFF {
+				near.insert((a, b));
+			}
+		}
+		// Only costs the next run time; saving results reports a
+		// broken cache.
+		saving = saving && cache.put_diffs(&known).is_ok();
+		bar.inc(chunk.len() as u64);
+	}
+	mp.clear().ok();
+	Ok(near)
+}
+
+fn details(e: &Entry, r: &Record) -> Result<Vec<Detail>> {
+	match (e.kind, &r.info) {
+		(Kind::Video, Some(info)) => video::details(&e.path, info),
+		_ => decode::details(&e.path),
+	}
+}
+
+/// Identifies two files as they are now, in either order.
+fn pair_key(a: &Entry, b: &Entry) -> [u8; 32] {
+	let one = |e: &Entry| {
+		let mut h = blake3::Hasher::new();
+		h.update(&e.size.to_le_bytes());
+		h.update(&e.mtime.to_le_bytes());
+		h.update(e.path.as_os_str().as_bytes());
+		*h.finalize().as_bytes()
+	};
+	let mut both = [one(a), one(b)];
+	both.sort();
+	*blake3::hash(both.as_flattened()).as_bytes()
 }
 
 /// `vecs` without rows that barely differ from the last one kept.
@@ -190,6 +338,7 @@ fn video_edges(
 	dev: &Device,
 	entries: &[Entry],
 	records: &[Record],
+	cache: &Cache,
 	threshold: f32,
 ) -> Result<Vec<Edge>> {
 	let (ids, vecs, owners) = embedded(entries, records, Kind::Video);
@@ -219,6 +368,9 @@ fn video_edges(
 		}
 	}
 	let mut edges = Vec::new();
+	// Near so far, but with little moving, so any difference may be too
+	// small for a thumbnail.
+	let mut still = Vec::new();
 	for (&(a, b), &n) in &cover {
 		if a > b {
 			continue;
@@ -231,20 +383,74 @@ fn video_edges(
 			continue;
 		}
 		let (ia, ib) = (ids[a as usize], ids[b as usize]);
-		let near = ca >= NEAR_COVER
+		let mut link = Link::Similar;
+		if ca >= NEAR_COVER
 			&& cb >= NEAR_COVER
-			&& same_length(&records[ia], &records[ib]);
-		let link = if near { Link::Near } else { Link::Similar };
+			&& same_length(&records[ia], &records[ib], 1.0)
+		{
+			let ta = thumbs(entries, records, cache, ia)?;
+			let tb = thumbs(entries, records, cache, ib)?;
+			if same_footage(&ta, &tb) {
+				link = Link::Near;
+				if is_static(&ta) {
+					still.push((ia.min(ib), ia.max(ib)));
+				}
+			}
+		}
 		edges.push((ia, ib, link, short));
+	}
+	let near = same_picture(entries, records, cache, &still)?;
+	let still: HashSet<(usize, usize)> = still.into_iter().collect();
+	for (a, b, link, _) in &mut edges {
+		let pair = (*a.min(b), *a.max(b));
+		if still.contains(&pair) && !near.contains(&pair) {
+			*link = Link::Similar;
+		}
 	}
 	Ok(edges)
 }
 
-fn same_length(a: &Record, b: &Record) -> bool {
+fn thumbs(
+	entries: &[Entry],
+	records: &[Record],
+	cache: &Cache,
+	i: usize,
+) -> Result<Vec<u8>> {
+	if let Some(t) = &records[i].thumbs {
+		return Ok(t.clone());
+	}
+	Ok(cache.thumbs(&entries[i].path)?.unwrap_or_default())
+}
+
+/// Whether two videos show the same thing at the same moments. Descriptors
+/// can't tell: a fixed camera or a screen recording scores alike whatever
+/// happens in it. One differing frame is enough to say no, though a copy at
+/// another frame rate can have those too, either side of a cut.
+fn same_footage(a: &[u8], b: &[u8]) -> bool {
+	let a = a.as_chunks::<{ decode::THUMB_LEN }>().0;
+	let b = b.as_chunks::<{ decode::THUMB_LEN }>().0;
+	!a.is_empty()
+		&& !b.is_empty()
+		&& a.iter().zip(b).all(|(a, b)| same_thumb(a, b))
+}
+
+fn same_thumb(a: &[u8], b: &[u8]) -> bool {
+	a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= NEAR_THUMB)
+}
+
+/// Whether at least half of a video's sampled frames look like the next.
+fn is_static(thumbs: &[u8]) -> bool {
+	let frames = thumbs.as_chunks::<{ decode::THUMB_LEN }>().0;
+	let same = frames.windows(2).filter(|w| same_thumb(&w[0], &w[1]));
+	same.count() * 2 >= frames.len() - 1
+}
+
+/// Lengths within 2%, or `slack` seconds.
+fn same_length(a: &Record, b: &Record, slack: f64) -> bool {
 	let (Some(a), Some(b)) = (&a.info, &b.info) else {
 		return false;
 	};
-	(a.duration - b.duration).abs() <= 1.0f64.max(a.duration * 0.02)
+	(a.duration - b.duration).abs() <= slack.max(a.duration * 0.02)
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -429,12 +635,13 @@ pub fn reclaimable(entries: &[Entry], g: &Group) -> u64 {
 	g.members[1..].iter().map(|m| entries[m.entry].size).sum()
 }
 
-/// Best first: most pixels, longest, highest bitrate, largest file, oldest,
+/// Best first: undamaged, most pixels, longest, highest bitrate, largest file, oldest,
 /// shortest path.
 fn rank(entries: &[Entry], records: &[Record], a: usize, b: usize) -> Ordering {
 	let key = |i: usize| {
 		let info = records[i].info.clone().unwrap_or_default();
 		(
+			!info.damaged,
 			info.width as u64 * info.height as u64,
 			(info.duration * 10.0) as u64,
 			info.bitrate,

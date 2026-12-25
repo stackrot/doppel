@@ -37,9 +37,8 @@ const FLUSH_EVERY: Duration = Duration::from_secs(5);
 
 enum Event {
 	Hashed(usize, [u8; 32]),
-	Image(usize, Info, u64),
-	/// Sent once all of a video's frames have been queued.
-	Video(usize, Info, usize),
+	/// Sent once a file's frames have been queued, with their number.
+	Decoded(usize, Pending, usize),
 	Embedded(usize, Vec<f32>),
 	Failed(usize),
 	Skipped,
@@ -54,6 +53,8 @@ struct Job {
 struct Pending {
 	info: Option<Info>,
 	phash: Option<u64>,
+	flat: bool,
+	thumbs: Option<Vec<u8>>,
 	expected: Option<usize>,
 	embed: Vec<f16>,
 }
@@ -92,7 +93,11 @@ fn rate(state: &ProgressState, w: &mut dyn std::fmt::Write) {
 	write!(w, "{:.0}/s", state.per_sec()).ok();
 }
 
-fn bar(mp: &MultiProgress, prefix: &'static str, len: usize) -> ProgressBar {
+pub fn bar(
+	mp: &MultiProgress,
+	prefix: &'static str,
+	len: usize,
+) -> ProgressBar {
 	let style = ProgressStyle::with_template(
 		"{prefix:>7} {bar:40.cyan/blue} {pos:>6}/{len:6} \
 		{rate:>8} eta {eta}",
@@ -215,14 +220,25 @@ fn analyse_image(e: &Entry, i: usize, tx: &Sender<Event>, jobs: &Sender<Job>) {
 	let info = Info {
 		width: d.width,
 		height: d.height,
+		duration: d.duration,
+		frames: d.frames,
+		damaged: d.damaged,
 		..Default::default()
 	};
-	tx.send(Event::Image(i, info, d.phash)).ok();
-	jobs.send(Job {
-		owner: i,
-		patches: d.sample.patches,
-	})
-	.ok();
+	let done = Pending {
+		info: Some(info),
+		phash: Some(d.phash),
+		flat: d.samples.iter().all(|s| s.flat),
+		..Default::default()
+	};
+	tx.send(Event::Decoded(i, done, d.samples.len())).ok();
+	for s in d.samples {
+		jobs.send(Job {
+			owner: i,
+			patches: s.patches,
+		})
+		.ok();
+	}
 }
 
 fn analyse_video(
@@ -232,24 +248,36 @@ fn analyse_video(
 	tx: &Sender<Event>,
 	jobs: &Sender<Job>,
 ) {
-	let Ok(probe) = video::probe(&e.path) else {
+	let Ok(mut probe) = video::probe(&e.path) else {
 		tx.send(Event::Failed(i)).ok();
 		return;
 	};
 	let mut queued = 0;
+	let mut thumbs = Vec::new();
 	let res = video::frames(&e.path, &probe, vaapi, |s| {
-		if !s.flat {
+		thumbs.extend(s.thumb);
+		if !s.sample.flat {
 			jobs.send(Job {
 				owner: i,
-				patches: s.patches,
+				patches: s.sample.patches,
 			})
 			.ok();
 			queued += 1;
 		}
 	});
 	let ev = match res {
-		Ok(_) => Event::Video(i, probe.info, queued),
-		Err(_) if queued > 0 => Event::Video(i, probe.info, queued),
+		Ok(n) => {
+			probe.info.damaged = video::incomplete(&probe, n);
+			if probe.info.duration <= 0.0 {
+				probe.info.duration = video::length(&probe, n);
+			}
+			let done = Pending {
+				info: Some(probe.info),
+				thumbs: Some(thumbs),
+				..Default::default()
+			};
+			Event::Decoded(i, done, queued)
+		}
 		Err(_) => Event::Failed(i),
 	};
 	tx.send(ev).ok();
@@ -338,15 +366,15 @@ fn collect(
 				progress(i).inc(1);
 				None
 			}
-			Event::Image(i, info, phash) => {
+			Event::Decoded(i, done, n) => {
+				// Some rows may have come back already.
 				let p = pending.entry(i).or_default();
-				(p.info, p.phash, p.expected) =
-					(Some(info), Some(phash), Some(1));
-				Some(i)
-			}
-			Event::Video(i, info, n) => {
-				let p = pending.entry(i).or_default();
-				(p.info, p.expected) = (Some(info), Some(n));
+				let embed = std::mem::take(&mut p.embed);
+				*p = Pending {
+					expected: Some(n),
+					embed,
+					..done
+				};
 				Some(i)
 			}
 			Event::Embedded(i, row) => {
@@ -365,6 +393,7 @@ fn collect(
 				let r = &mut records[i];
 				(r.info, r.phash, r.embed) =
 					(p.info, p.phash, Some(p.embed));
+				(r.flat, r.thumbs) = (p.flat, p.thumbs);
 				dirty.push(i);
 				progress(i).inc(1);
 			}
@@ -400,5 +429,8 @@ fn flush(
 	cache.store(dirty
 		.iter()
 		.map(|&i| (entries[i].path.as_path(), &records[i])))?;
+	for &i in dirty {
+		records[i].thumbs = None;
+	}
 	Ok(())
 }

@@ -13,7 +13,7 @@ use image::{DynamicImage, RgbImage, imageops};
 use serde_json::Value;
 
 use crate::cache::Info;
-use crate::decode::{self, Sample};
+use crate::decode::{self, Detail, MOMENTS, Sample};
 
 /// Minimum spacing between sampled frames, in seconds.
 const INTERVAL: f64 = 2.0;
@@ -26,6 +26,14 @@ pub struct Probe {
 	pub info: Info,
 	/// Clockwise rotation needed for display: 0, 90, 180 or 270.
 	turn: u32,
+	/// Length of the video track, which the file's own sound may outlast.
+	track: f64,
+}
+
+/// One sampled frame: its model input and its miniature.
+pub struct Shot {
+	pub sample: Sample,
+	pub thumb: Vec<u8>,
 }
 
 pub fn probe(path: &Path) -> Result<Probe> {
@@ -35,11 +43,14 @@ pub fn probe(path: &Path) -> Result<Probe> {
 			"error",
 			"-select_streams",
 			"v:0",
+			"-read_intervals",
+			"%+#1",
 			"-show_entries",
 		])
 		.arg(concat!(
-			"stream=codec_name,width,height:",
-			"stream_side_data=rotation:format=duration,bit_rate"
+			"stream=codec_name,width,height,duration:packet=pts_time:",
+			"stream_tags=DURATION:",
+			"stream_side_data=rotation:format=duration,start_time,bit_rate"
 		))
 		.args(["-of", "json"])
 		.arg(path)
@@ -73,8 +84,42 @@ pub fn probe(path: &Path) -> Result<Probe> {
 		duration: num(&v["format"]["duration"]).unwrap_or(0.0),
 		codec: stream["codec_name"].as_str().unwrap_or("?").to_owned(),
 		bitrate: num(&v["format"]["bit_rate"]).unwrap_or(0.0) as u64,
+		..Default::default()
 	};
-	Ok(Probe { info, turn })
+	// Matroska counts a track's length from the start of the file, even if
+	// its picture starts late, as in clips cut without re-encoding. Only
+	// the first packet tells: it reports one start for every track too.
+	let opens = num(&v["format"]["start_time"]).unwrap_or(0.0);
+	let start = num(&v["packets"][0]["pts_time"]).unwrap_or(opens);
+	let track = num(&stream["duration"])
+		.or_else(|| clock(stream["tags"]["DURATION"].as_str()?))
+		.unwrap_or(info.duration)
+		.min(opens + info.duration - start);
+	Ok(Probe { info, turn, track })
+}
+
+/// Seconds in Matroska's HH:MM:SS.fraction.
+fn clock(s: &str) -> Option<f64> {
+	s.split(':').try_fold(0.0, |t, part| {
+		Some(t * 60.0 + part.parse::<f64>().ok()?)
+	})
+}
+
+/// Seconds between sampled frames. Goes up in steps, so that copies whose
+/// lengths differ slightly are still sampled at the same moments.
+fn interval(p: &Probe) -> f64 {
+	INTERVAL.max((p.info.duration / MAX_FRAMES * 2.0).ceil() / 2.0)
+}
+
+/// Roughly how long `n` sampled frames last, for files that don't say.
+pub fn length(p: &Probe, n: usize) -> f64 {
+	n as f64 * interval(p)
+}
+
+/// Whether `n` sampled frames are too few for the footage's length, which
+/// ffmpeg rounds to a whole number of intervals.
+pub fn incomplete(p: &Probe, n: usize) -> bool {
+	n as f64 + 0.75 < p.track / interval(p) * 0.99
 }
 
 /// Stored (pre-rotation) frame size scaled to SHORT on the short side.
@@ -100,27 +145,38 @@ fn upright(img: RgbImage, turn: u32) -> RgbImage {
 	}
 }
 
-/// Streams model-ready frames to `sink`; returns how many were produced.
-/// Falls back to software decoding when VAAPI cannot handle the stream.
+/// Streams sampled frames to `sink`; returns how many were produced. When
+/// VAAPI cannot handle the stream, or gives up partway, software decoding
+/// supplies the rest.
 pub fn frames(
 	path: &Path,
 	probe: &Probe,
 	vaapi: bool,
-	mut sink: impl FnMut(Sample),
+	mut sink: impl FnMut(Shot),
 ) -> Result<usize> {
-	if vaapi && let Ok(n @ 1..) = sampled(path, probe, true, &mut sink) {
-		return Ok(n);
+	let mut done = 0;
+	if vaapi {
+		let res = sampled(path, probe, true, &mut done, &mut sink);
+		if res.is_ok() && done > 0 && !incomplete(probe, done) {
+			return Ok(done);
+		}
 	}
-	sampled(path, probe, false, &mut sink)
+	let res = sampled(path, probe, false, &mut done, &mut sink);
+	if done == 0 {
+		res?;
+	}
+	Ok(done)
 }
 
+/// Runs one decoder, passing on the frames after the first `done`.
 fn sampled(
 	path: &Path,
 	probe: &Probe,
 	vaapi: bool,
-	sink: &mut impl FnMut(Sample),
-) -> Result<usize> {
-	let every = INTERVAL.max(probe.info.duration / MAX_FRAMES);
+	done: &mut usize,
+	sink: &mut impl FnMut(Shot),
+) -> Result<()> {
+	let every = interval(probe);
 	let (w, h) = scaled(probe);
 	let mut cmd = Command::new("ffmpeg");
 	cmd.args(["-nostdin", "-v", "error", "-noautorotate"]);
@@ -153,8 +209,16 @@ fn sampled(
 	let res = loop {
 		match decode::read_ppm(&mut out) {
 			Ok(Some(img)) => {
-				sink(decode::sample(&upright(img, probe.turn)));
 				n += 1;
+				if n <= *done {
+					continue;
+				}
+				let img = upright(img, probe.turn);
+				sink(Shot {
+					sample: decode::sample(&img),
+					thumb: decode::thumb(&img),
+				});
+				*done = n;
 			}
 			Ok(None) => break Ok(()),
 			Err(e) => break Err(e),
@@ -166,23 +230,40 @@ fn sampled(
 	if n == 0 && !status.success() {
 		bail!("ffmpeg could not decode");
 	}
-	Ok(n)
+	Ok(())
 }
 
 /// A representative frame for the review UI.
 pub fn still(path: &Path, info: &Info) -> Result<DynamicImage> {
-	let at = format!("{:.2}", info.duration * 0.2);
+	let img = frame_at(path, info.duration * 0.2, "scale=-2:720")?;
+	Ok(DynamicImage::ImageRgb8(img))
+}
+
+/// Full-size frames from MOMENTS spread over a video, for
+/// `decode::difference`.
+pub fn details(path: &Path, info: &Info) -> Result<Vec<Detail>> {
+	// Whole seconds, so that copies agree on the moments.
+	let step = info.duration.floor() / MOMENTS as f64;
+	(0..MOMENTS)
+		.map(|k| {
+			let at = (k as f64 + 0.5) * step;
+			Ok(decode::detail(frame_at(path, at, "null")?))
+		})
+		.collect()
+}
+
+fn frame_at(path: &Path, at: f64, filter: &str) -> Result<RgbImage> {
+	let at = format!("{at:.2}");
 	let out = Command::new("ffmpeg")
 		.args(["-nostdin", "-v", "error", "-ss", &at, "-i"])
 		.arg(path)
-		.args(["-frames:v", "1", "-vf", "scale=-2:720"])
+		.args(["-frames:v", "1", "-vf", filter])
 		.args(["-f", "image2pipe", "-pix_fmt", "rgb24"])
 		.args(["-c:v", "ppm", "-"])
 		.stdin(Stdio::null())
 		.stderr(Stdio::null())
 		.output()
 		.context("running ffmpeg")?;
-	let img = decode::read_ppm(&mut std::io::Cursor::new(out.stdout))?
-		.context("ffmpeg gave no frame")?;
-	Ok(DynamicImage::ImageRgb8(img))
+	decode::read_ppm(&mut std::io::Cursor::new(out.stdout))?
+		.context("ffmpeg gave no frame")
 }
