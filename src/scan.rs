@@ -1,7 +1,8 @@
 //! Filesystem walk: finds image and video files under the given roots.
 
 use std::collections::HashSet;
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -24,11 +25,31 @@ const VIDEOS: &[&str] = &[
 	"ts", "mts", "m2ts", "3gp", "ogv",
 ];
 
-pub fn kind_of(path: &Path) -> Option<Kind> {
+/// Extensions MPEG transport streams share with TypeScript sources.
+const STREAMS: &[&str] = &["ts", "mts", "m2ts"];
+
+/// Whether a file starts with two transport stream packets, each opening
+/// with a sync byte. Blu-ray's put a 4-byte timestamp before every packet.
+fn transport_stream(path: &Path) -> bool {
+	let mut head = [0u8; 197];
+	let Ok(mut f) = File::open(path) else {
+		return false;
+	};
+	if f.read_exact(&mut head).is_err() {
+		return false;
+	}
+	[(0, 188), (4, 196)]
+		.iter()
+		.any(|&(a, b)| head[a] == 0x47 && head[b] == 0x47)
+}
+
+fn kind_of(path: &Path) -> Option<Kind> {
 	let ext = path.extension()?.to_str()?.to_ascii_lowercase();
 	if IMAGES.contains(&ext.as_str()) {
 		Some(Kind::Image)
-	} else if VIDEOS.contains(&ext.as_str()) {
+	} else if VIDEOS.contains(&ext.as_str())
+		&& (!STREAMS.contains(&ext.as_str()) || transport_stream(path))
+	{
 		Some(Kind::Video)
 	} else {
 		None
