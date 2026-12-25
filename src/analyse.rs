@@ -321,7 +321,6 @@ fn collect(
 			}
 			Event::Failed(i) => {
 				records[i].failed = true;
-				dirty.push(i);
 				progress(i).inc(1);
 				None
 			}

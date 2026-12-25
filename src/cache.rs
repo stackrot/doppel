@@ -34,6 +34,7 @@ pub struct Record {
 	/// One DIM-wide row per image, or per usable video frame. `Some` with
 	/// no rows means analysed but nothing usable (e.g. an all-black video).
 	pub embed: Option<Vec<f16>>,
+	/// Could not be decoded this run. Not cached, so the next one retries.
 	pub failed: bool,
 }
 
@@ -88,9 +89,7 @@ impl Cache {
 			)
 			.optional()?;
 		if tag.as_deref() != Some(EMBED_TAG) {
-			conn.execute_batch(
-				"UPDATE files SET embed = NULL, failed = 0;",
-			)?;
+			conn.execute_batch("UPDATE files SET embed = NULL;")?;
 			conn.execute(
 				"INSERT OR REPLACE INTO meta VALUES ('embed', ?1)",
 				[EMBED_TAG],
@@ -109,7 +108,7 @@ impl Cache {
 		let embed = if embeds { "embed" } else { "NULL" };
 		let mut stmt = self.conn.prepare(&format!(
 			"SELECT path, size, mtime, hash, phash, width, height,
-				duration, codec, bitrate, {embed}, failed
+				duration, codec, bitrate, {embed}
 			FROM files WHERE path = ?1 OR path > ?2 AND path < ?3",
 		))?;
 		let mut out = HashMap::new();
@@ -141,9 +140,9 @@ impl Cache {
 			let mut stmt = tx.prepare_cached(
 				"INSERT INTO files (path, size, mtime, hash, phash,
 					width, height, duration, codec, bitrate,
-					embed, failed)
+					embed)
 				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-					?11, ?12)
+					?11)
 				ON CONFLICT (path) DO UPDATE SET
 					hash = excluded.hash,
 					phash = excluded.phash,
@@ -156,7 +155,6 @@ impl Cache {
 						AND mtime = excluded.mtime,
 						ifnull(excluded.embed, embed),
 						excluded.embed),
-					failed = excluded.failed,
 					size = excluded.size,
 					mtime = excluded.mtime",
 			)?;
@@ -180,7 +178,6 @@ impl Cache {
 					info.map(|i| i.codec.as_str()),
 					info.map(|i| i.bitrate as i64),
 					embed,
-					r.failed,
 				])?;
 			}
 		}
@@ -234,7 +231,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
 				.map(|v| f16::from_le_bytes(*v))
 				.collect()
 		}),
-		failed: r.get(11)?,
+		failed: false,
 	};
 	Ok((PathBuf::from(OsStr::from_bytes(&path)), rec))
 }

@@ -260,10 +260,11 @@ fn main() -> Result<()> {
 		&opts,
 	)?;
 	drop(model);
-	let failed = records.iter().filter(|r| r.failed).count();
-	if failed > 0 {
-		let files = tui::count(failed, "file");
-		eprintln!("skipped {files} that could not be decoded");
+	for (e, r) in entries.iter().zip(&records) {
+		if r.failed {
+			let path = e.path.display();
+			eprintln!("skipped, could not be decoded: {path}");
+		}
 	}
 	let t = group::Thresholds {
 		image: args.threshold,
