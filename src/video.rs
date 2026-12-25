@@ -267,3 +267,44 @@ fn frame_at(path: &Path, at: f64, filter: &str) -> Result<RgbImage> {
 	decode::read_ppm(&mut std::io::Cursor::new(out.stdout))?
 		.context("ffmpeg gave no frame")
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn lasting(duration: f64) -> Probe {
+		let info = Info {
+			duration,
+			..Default::default()
+		};
+		Probe {
+			info,
+			turn: 0,
+			track: duration,
+		}
+	}
+
+	#[test]
+	fn missing_frames_mean_damage() {
+		let p = lasting(40.0);
+		assert!(incomplete(&p, 17));
+		assert!(!incomplete(&p, 20));
+		assert!(!incomplete(&lasting(39.0), 19));
+		assert!(!incomplete(&lasting(3.0), 1));
+		assert!(incomplete(&lasting(10.0), 4));
+		assert!(!incomplete(&lasting(10.0), 5));
+	}
+
+	#[test]
+	fn copies_are_sampled_alike() {
+		assert_eq!(interval(&lasting(30.0)), 2.0);
+		let (a, b) = (lasting(7000.0), lasting(7001.5));
+		assert_eq!(interval(&a), interval(&b));
+	}
+
+	#[test]
+	fn reads_matroska_lengths() {
+		assert_eq!(clock("01:02:03.500000000"), Some(3723.5));
+		assert_eq!(clock("N/A"), None);
+	}
+}

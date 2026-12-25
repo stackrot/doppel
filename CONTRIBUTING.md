@@ -68,6 +68,7 @@ in `README.md`.
 cargo build --locked --release
 cargo fmt --check
 cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
 cargo install cargo-audit --locked --version 0.23.0
 cargo audit --deny warnings
 ```
@@ -76,8 +77,8 @@ CI runs these on every PR, and on pushes to `main` unless they only change
 docs. `.cargo/audit.toml` lists
 the only advisories the audit lets through.
 
-There's no test suite, and CI doesn't run doppel itself. To measure
-accuracy, install it with `cargo install --path .` and score it against the
+The tests need no GPU, model or ffmpeg, so they don't cover matching from end
+to end, and CI doesn't run doppel itself. To measure accuracy, install it with `cargo install --path .` and score it against the
 sample corpus:
 
 ```sh

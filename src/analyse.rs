@@ -434,3 +434,73 @@ fn flush(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn entry(i: usize) -> Entry {
+		Entry {
+			path: format!("/r/{i}.jpg").into(),
+			size: 1,
+			mtime: 1,
+			kind: Kind::Image,
+		}
+	}
+
+	fn hidden() -> ([ProgressBar; 3], ProgressBar) {
+		let bar = ProgressBar::hidden;
+		([bar(), bar(), bar()], bar())
+	}
+
+	#[test]
+	fn saves_long_before_the_end_and_skips_failures() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("c.sqlite");
+		let mut cache = Cache::open(&path).unwrap();
+		let entries = [entry(0), entry(1)];
+		let mut records = vec![Record::fresh(1, 1); 2];
+		let (bars, frames) = hidden();
+		let (tx, rx) = bounded(4);
+		tx.send(Event::Hashed(0, [1; 32])).unwrap();
+		tx.send(Event::Failed(1)).unwrap();
+		thread::scope(|s| {
+			s.spawn(|| {
+				let (e, r) = (&entries, &mut records);
+				collect(e, r, &mut cache, rx, &bars, &frames)
+			});
+			// The run is still going: `tx` is open.
+			thread::sleep(FLUSH_EVERY + Duration::from_secs(1));
+			let other = Cache::open(&path).unwrap();
+			let rows = other.load(&["/r".into()], true).unwrap();
+			assert_eq!(rows.len(), 1);
+			drop(tx);
+		});
+		assert!(records[1].failed);
+		let rows = cache.load(&["/r".into()], true).unwrap();
+		assert!(!rows.contains_key(&entries[1].path));
+	}
+
+	#[test]
+	fn carries_on_when_the_cache_fails() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("c.sqlite");
+		let mut cache = Cache::open(&path).unwrap();
+		rusqlite::Connection::open(&path)
+			.unwrap()
+			.execute_batch("DROP TABLE files")
+			.unwrap();
+		let n = FLUSH + 1;
+		let entries: Vec<Entry> = (0..n).map(entry).collect();
+		let mut records = vec![Record::fresh(1, 1); n];
+		let (bars, frames) = hidden();
+		let (tx, rx) = bounded(n);
+		for i in 0..n {
+			tx.send(Event::Hashed(i, [1; 32])).unwrap();
+		}
+		drop(tx);
+		let r = &mut records;
+		collect(&entries, r, &mut cache, rx, &bars, &frames);
+		assert!(records.iter().all(|r| r.hash.is_some()));
+	}
+}

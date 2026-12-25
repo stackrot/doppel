@@ -756,3 +756,182 @@ fn phash(img: &RgbImage, r: &Region) -> u64 {
 		.enumerate()
 		.fold(0, |h, (i, &c)| h | ((c > median) as u64) << i)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use image::codecs::gif::GifEncoder;
+	use image::{Delay, Frame, Rgb, Rgba, RgbaImage, imageops};
+
+	/// Small, repeatable pseudo-random numbers.
+	struct Dice(u64);
+
+	impl Dice {
+		fn roll(&mut self, below: u32) -> u32 {
+			self.0 = self.0.wrapping_mul(6364136223846793005) + 1;
+			(self.0 >> 33) as u32 % below
+		}
+	}
+
+	fn fill(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, v: u8) {
+		for y in y..(y + h).min(img.height()) {
+			for x in x..(x + w).min(img.width()) {
+				img.put_pixel(x, y, Rgb([v; 3]));
+			}
+		}
+	}
+
+	/// A letterhead with ruled rows of word-like marks.
+	fn document(seed: u64) -> RgbImage {
+		let mut dice = Dice(seed);
+		let mut img = RgbImage::from_pixel(1240, 1754, Rgb([255; 3]));
+		fill(&mut img, 0, 0, 1240, 250, 60);
+		fill(&mut img, 0, 1500, 500, 254, 120);
+		for row in 0..14 {
+			let y = 300 + row * 90;
+			fill(&mut img, 60, y - 20, 1120, 2, 170);
+			let mut x = 60;
+			for _ in 0..2 + dice.roll(6) {
+				let letters = 3 + dice.roll(6);
+				for _ in 0..letters {
+					let tall = 12 + dice.roll(14);
+					fill(&mut img, x, y, 4, tall, 0);
+					fill(&mut img, x, y + 12, 10, 3, 0);
+					x += 16;
+				}
+				x += 14;
+			}
+		}
+		img
+	}
+
+	fn save(img: impl Into<DynamicImage>, path: &Path) -> Decoded {
+		img.into().save(path).unwrap();
+		image(path).unwrap()
+	}
+
+	fn apart(a: &Path, b: &Path) -> f32 {
+		difference(&details(a).unwrap(), &details(b).unwrap())
+	}
+
+	#[test]
+	fn tells_documents_on_one_template_apart() {
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		let one = save(document(1), &at("1.png"));
+		let two = save(document(2), &at("2.png"));
+		// What makes this case hard: the pHashes agree.
+		assert!((one.phash ^ two.phash).count_ones() <= 8);
+		let limit = crate::group::NEAR_DIFF;
+		assert!(apart(&at("1.png"), &at("2.png")) > limit);
+		let mut dated = document(1);
+		fill(&mut dated, 60, 300, 10, 14, 255);
+		save(dated, &at("dated.png"));
+		assert!(apart(&at("1.png"), &at("dated.png")) > limit);
+		save(document(1), &at("1.jpg"));
+		assert!(apart(&at("1.png"), &at("1.jpg")) <= limit);
+
+		let small = imageops::resize(
+			&document(1),
+			620,
+			877,
+			imageops::FilterType::Lanczos3,
+		);
+		save(small, &at("small.jpg"));
+		assert!(apart(&at("1.png"), &at("small.jpg")) <= limit);
+	}
+
+	#[test]
+	fn lines_up_odd_sizes_and_checks_colour() {
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		let mut img = document(1);
+		for (_, y, p) in img.enumerate_pixels_mut() {
+			p[1] = if y < 877 { p[1] / 2 } else { p[1] };
+		}
+		let small = imageops::thumbnail(&img, 640, 627);
+		save(small.clone(), &at("a.png"));
+		// As ffmpeg decodes an odd-sized HEIC.
+		let cut = imageops::crop_imm(&small, 0, 0, 640, 626);
+		save(cut.to_image(), &at("cut.png"));
+		let limit = crate::group::NEAR_DIFF;
+		assert!(apart(&at("a.png"), &at("cut.png")) <= limit);
+		save(DynamicImage::from(small).into_luma8(), &at("grey.png"));
+		assert!(apart(&at("a.png"), &at("grey.png")) > limit);
+	}
+
+	#[test]
+	fn sees_shapes_drawn_on_transparency() {
+		let dir = tempfile::tempdir().unwrap();
+		let shape = |name: &str, inside: fn(i32, i32) -> bool| {
+			let img = RgbaImage::from_fn(300, 300, |x, y| {
+				let on = inside(x as i32 - 150, y as i32 - 150);
+				Rgba([0, 0, 0, if on { 255 } else { 0 }])
+			});
+			let path = dir.path().join(name);
+			assert!(!save(img, &path).samples[0].flat);
+			path
+		};
+		let disc = shape("disc.png", |x, y| x * x + y * y < 10_000);
+		let bar =
+			shape("bar.png", |x, y| x.abs() < 130 && y.abs() < 20);
+		assert!(apart(&disc, &bar) > crate::group::NEAR_DIFF);
+	}
+
+	/// A square crossing the screen after a black opening frame.
+	fn film(path: &Path, shade: u8, frames: u32) {
+		let f = std::fs::File::create(path).unwrap();
+		let mut gif = GifEncoder::new(f);
+		for i in 0..frames {
+			let mut img = RgbImage::new(200, 120);
+			if i > 0 {
+				fill(&mut img, 0, 0, 200, 120, shade);
+				fill(&mut img, 70, 0, 60, 20, 128);
+				let x = i * 180 / frames;
+				fill(&mut img, x, 40, 30, 30, 255 - shade);
+			}
+			let img = DynamicImage::ImageRgb8(img).into_rgba8();
+			let delay = Delay::from_numer_denom_ms(100, 1);
+			gif.encode_frame(Frame::from_parts(img, 0, 0, delay))
+				.unwrap();
+		}
+	}
+
+	#[test]
+	fn looks_past_an_animations_first_frame() {
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		film(&at("a.gif"), 40, 10);
+		film(&at("b.gif"), 200, 10);
+		let whole = std::fs::read(at("a.gif")).unwrap();
+		assert_eq!(whole.last(), Some(&b';'));
+		std::fs::write(at("c.gif"), &whole[..whole.len() - 1]).unwrap();
+		assert!(!image(&at("c.gif")).unwrap().damaged);
+		std::fs::write(at("c.gif"), &whole[..whole.len() - 40])
+			.unwrap();
+		assert!(image(&at("c.gif")).unwrap().damaged);
+		let a = image(&at("a.gif")).unwrap();
+		assert_eq!((a.frames, a.samples.len()), (10, MOMENTS - 1));
+		assert!((a.duration - 1.0).abs() < 0.01);
+		assert_eq!(apart(&at("a.gif"), &at("a.gif")), 0.0);
+		assert!(apart(&at("a.gif"), &at("b.gif"))
+			> crate::group::NEAR_DIFF);
+	}
+
+	#[test]
+	fn flags_files_cut_short() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("a.jpg");
+		assert!(!save(document(1), &path).damaged);
+		let whole = std::fs::read(&path).unwrap();
+		std::fs::write(&path, &whole[..whole.len() * 7 / 8]).unwrap();
+		assert!(image(&path).unwrap().damaged);
+		std::fs::write(&path, &whole[..whole.len() - 2]).unwrap();
+		assert!(!image(&path).unwrap().damaged);
+		// Stray bytes before a marker, as some cameras write.
+		let mut odd = whole[..whole.len() - 2].to_vec();
+		odd.extend([0, 1, 2, 0xff, 0xd9]);
+		std::fs::write(&path, odd).unwrap();
+		assert!(!image(&path).unwrap().damaged);
+	}
+}

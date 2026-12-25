@@ -320,3 +320,73 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
 	};
 	Ok((PathBuf::from(OsStr::from_bytes(&path)), rec))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn record(mtime: i64) -> Record {
+		Record {
+			embed: Some(vec![f16::ONE; 4]),
+			thumbs: Some(vec![7; 3]),
+			..Record::fresh(10, mtime)
+		}
+	}
+
+	#[test]
+	fn loads_only_the_roots_and_keeps_embeddings() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut c = Cache::open(&dir.path().join("c.sqlite")).unwrap();
+		let paths = ["/a/x.jpg", "/a/b/y.jpg", "/a-b/z.jpg", "/ab.jpg"];
+		let rec = record(1);
+		c.store(paths.map(|p| (Path::new(p), &rec))).unwrap();
+		let root = [PathBuf::from("/a")];
+		let rows = c.load(&root, false).unwrap();
+		assert_eq!(rows.len(), 2);
+		assert_eq!(
+			c.load(&[PathBuf::from("/")], true).unwrap().len(),
+			4
+		);
+
+		// As an --exact run would: a new hash, no embedding to hand.
+		let x = Path::new(paths[0]);
+		let mut seen = rows[x].clone();
+		assert!(seen.embed.is_none());
+		seen.hash = Some([1; 32]);
+		c.store([(x, &seen)]).unwrap();
+		let back = &c.load(&root, true).unwrap()[x];
+		assert_eq!(back.hash, Some([1; 32]));
+		assert_eq!(back.embed, rec.embed);
+		assert_eq!(c.thumbs(x).unwrap(), rec.thumbs);
+
+		// A changed file's old embedding must not survive.
+		c.store([(x, &Record::fresh(10, 2))]).unwrap();
+		assert!(c.load(&root, true).unwrap()[x].embed.is_none());
+		assert_eq!(c.thumbs(x).unwrap(), None);
+	}
+
+	#[test]
+	fn upgrades_an_older_cache() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("c.sqlite");
+		Connection::open(&path)
+			.unwrap()
+			.execute_batch(
+				"CREATE TABLE files (
+					path BLOB PRIMARY KEY, size INTEGER NOT NULL,
+					mtime INTEGER NOT NULL, hash BLOB,
+					phash INTEGER, width INTEGER, height INTEGER,
+					duration REAL, codec TEXT, bitrate INTEGER,
+					embed BLOB,
+					failed INTEGER NOT NULL DEFAULT 0);
+				INSERT INTO files (path, size, mtime, hash, failed)
+				VALUES (CAST('/a/x' AS BLOB), 1, 1, zeroblob(32), 1);",
+			)
+			.unwrap();
+		let mut c = Cache::open(&path).unwrap();
+		let rows = c.load(&[PathBuf::from("/a")], true).unwrap();
+		let old = &rows[Path::new("/a/x")];
+		assert!(old.hash.is_some() && !old.analysed());
+		c.store([(Path::new("/a/y"), &record(1))]).unwrap();
+	}
+}

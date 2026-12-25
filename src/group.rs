@@ -656,3 +656,116 @@ fn rank(entries: &[Entry], records: &[Record], a: usize, b: usize) -> Ordering {
 			.len()
 			.cmp(&entries[b].path.as_os_str().len()))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::cache::Info;
+
+	fn image(phash: u64) -> Record {
+		let info = Info {
+			width: 100,
+			height: 100,
+			frames: 1,
+			..Default::default()
+		};
+		Record {
+			phash: Some(phash),
+			info: Some(info),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn animations_are_not_copies_of_stills_or_other_lengths() {
+		let still = image(1);
+		assert!(maybe_near(&still, &image(3)));
+		assert!(!maybe_near(&still, &image(!0)));
+		let run = |duration| {
+			let mut r = image(1);
+			let info = r.info.as_mut().unwrap();
+			(info.frames, info.duration) = (20, duration);
+			r
+		};
+		assert!(!maybe_near(&still, &run(2.0)));
+		assert!(maybe_near(&run(2.0), &run(2.0)));
+		assert!(!maybe_near(&run(2.0), &run(4.0)));
+	}
+
+	#[test]
+	fn blank_pictures_are_not_copies() {
+		let blank = Record {
+			flat: true,
+			..image(1)
+		};
+		assert!(!maybe_near(&blank, &blank.clone()));
+		assert!(maybe_near(&blank, &image(1)));
+	}
+
+	#[test]
+	fn a_static_shot_counts_once() {
+		let row = |k: usize| {
+			let mut r = vec![f16::ZERO; DIM];
+			r[k] = f16::ONE;
+			r
+		};
+		let vecs = [row(0), row(0), row(1), row(1), row(0)].concat();
+		let want = [row(0), row(1), row(0)].concat();
+		assert_eq!(distinct(&vecs), want);
+	}
+
+	#[test]
+	fn footage_must_agree_all_the_way_through() {
+		let a = vec![100; 20 * decode::THUMB_LEN];
+		let mut b: Vec<u8> = a.iter().map(|v| v + 3).collect();
+		assert!(same_footage(&a, &b));
+		// Someone crosses a small part of one frame.
+		b[5 * decode::THUMB_LEN + 77] = 180;
+		assert!(!same_footage(&a, &b));
+		assert!(!same_footage(&[], &[]));
+		assert!(is_static(&a));
+		let cuts: Vec<u8> = (0..20u8)
+			.flat_map(|f| [f % 2 * 90; decode::THUMB_LEN])
+			.collect();
+		assert!(!is_static(&cuts));
+	}
+
+	#[test]
+	fn ranks_damaged_files_last() {
+		let entry = |path: &str| Entry {
+			path: path.into(),
+			size: 1,
+			mtime: 1,
+			kind: Kind::Image,
+		};
+		let entries = [entry("/big"), entry("/small")];
+		let mut records = [image(1), image(1)];
+		let big = records[0].info.as_mut().unwrap();
+		(big.width, big.damaged) = (900, true);
+		let edge = [(0, 1, Link::Near, 1.0)];
+		let groups = components(&entries, &records, &edge);
+		assert_eq!(groups[0].members[0].entry, 1);
+		assert_eq!(default_marks(&groups[0]), [false, true]);
+	}
+
+	#[test]
+	fn marks_only_spare_copies_among_edits() {
+		let member = |link, set| Member {
+			entry: 0,
+			link,
+			score: 1.0,
+			leader: false,
+			set,
+		};
+		let g = Group {
+			kind: Kind::Image,
+			link: Link::Similar,
+			members: vec![
+				member(Link::Exact, Some(0)),
+				member(Link::Exact, Some(0)),
+				member(Link::Similar, None),
+			],
+		};
+		assert_eq!(default_marks(&g), [false, true, false]);
+	}
+}

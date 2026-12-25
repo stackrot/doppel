@@ -755,3 +755,123 @@ impl App<'_> {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::group::Member;
+
+	fn group(entries: std::ops::Range<usize>) -> Group {
+		let first = entries.start;
+		let members = entries.map(|entry| Member {
+			entry,
+			link: Link::Near,
+			score: 1.0,
+			leader: entry == first,
+			set: None,
+		});
+		Group {
+			kind: Kind::Image,
+			link: Link::Near,
+			members: members.collect(),
+		}
+	}
+
+	fn app<'a>(
+		entries: &'a [Entry],
+		records: &'a [Record],
+		groups: Vec<Group>,
+	) -> App<'a> {
+		App {
+			entries,
+			records,
+			marks: groups.iter().map(default_marks).collect(),
+			groups,
+			groups_state: ListState::default()
+				.with_selected(Some(0)),
+			members_state: TableState::default()
+				.with_selected(Some(0)),
+			previews: Previews::new(Picker::halfblocks()),
+			prompt: None,
+			status: String::new(),
+			freed: 0,
+		}
+	}
+
+	#[test]
+	fn survives_an_empty_list() {
+		let mut app = app(&[], &[], Vec::new());
+		app.prefetch();
+		assert!(app.key(KeyCode::Char(' ')));
+		assert!(app.key(KeyCode::Down));
+		assert!(!app.key(KeyCode::Char('q')));
+	}
+
+	#[test]
+	fn previews_wanted_at_once_fit_the_cache() {
+		let mut app = app(&[], &[], vec![group(0..60), group(60..120)]);
+		for m in [0, 30, 59] {
+			app.members_state.select(Some(m));
+			let wanted = app.wanted();
+			assert!(wanted.len() <= PREVIEW_CACHE);
+			assert_eq!(wanted[0], m);
+			for shown in [0, 1] {
+				assert!(wanted.contains(&shown));
+			}
+			assert!(wanted.contains(&60));
+		}
+	}
+
+	#[test]
+	fn an_edit_does_not_stand_in_for_the_original() {
+		let dir = tempfile::tempdir().unwrap();
+		for name in ["a.jpg", "b.jpg", "crop.jpg"] {
+			std::fs::write(dir.path().join(name), "x").unwrap();
+		}
+		let mut entries =
+			crate::scan::walk(&[dir.path().to_path_buf()]).entries;
+		entries.sort_by(|a, b| a.path.cmp(&b.path));
+		let records = vec![Record::fresh(1, 0); 3];
+		let mut g = group(0..3);
+		g.link = Link::Similar;
+		(g.members[0].set, g.members[1].set) = (Some(0), Some(0));
+		let mut app = app(&entries, &records, vec![g]);
+		assert_eq!(app.marks[0], [false, true, false]);
+		assert!(app.spare(0, 1));
+		std::fs::remove_file(&entries[0].path).unwrap();
+		app.trash(&[0]);
+		assert!(entries[1].path.exists());
+	}
+
+	#[test]
+	fn never_trashes_the_last_copy() {
+		let dir = tempfile::tempdir().unwrap();
+		for name in ["a.jpg", "b.jpg"] {
+			std::fs::write(dir.path().join(name), "same").unwrap();
+		}
+		let mut entries =
+			crate::scan::walk(&[dir.path().to_path_buf()]).entries;
+		entries.sort_by(|a, b| a.path.cmp(&b.path));
+		let records = vec![Record::fresh(4, 0); 2];
+		let mut app = app(&entries, &records, vec![group(0..2)]);
+		assert!(app.spare(0, 1));
+		std::fs::remove_file(&entries[0].path).unwrap();
+		assert!(!app.spare(0, 1));
+		app.trash(&[0]);
+		assert!(entries[1].path.exists());
+		assert_eq!(app.groups[0].members.len(), 2);
+
+		// The kept file is back, but the marked one is now another.
+		std::fs::write(&entries[0].path, "same").unwrap();
+		let entries = [
+			crate::scan::walk(&[entries[0].path.clone()])
+				.entries
+				.remove(0),
+			entries.remove(1),
+		];
+		std::fs::write(&entries[1].path, "different").unwrap();
+		let mut app = self::app(&entries, &records, vec![group(0..2)]);
+		app.trash(&[0]);
+		assert!(entries[1].path.exists());
+	}
+}

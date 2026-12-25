@@ -43,6 +43,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo test --locked --release
       - run: cargo build --locked --release
 
   audit:

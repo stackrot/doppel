@@ -233,3 +233,18 @@ pub fn search(
 	}
 	Ok(hits)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn one_owner_cannot_crowd_out_the_rest() {
+		let owners = [1, 1, 1, 1, 2, 3, 3];
+		let sims = [0.9, 0.95, 0.9, 0.9, 0.8, 0.2, 0.7];
+		let best = best_per_owner(&sims, &owners, 2, 0.5);
+		assert_eq!(best, [(1, 0.95), (4, 0.8)]);
+		let best = best_per_owner(&sims, &owners, 9, 0.5);
+		assert_eq!(best, [(1, 0.95), (4, 0.8), (6, 0.7)]);
+	}
+}
