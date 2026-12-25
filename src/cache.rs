@@ -99,47 +99,39 @@ impl Cache {
 		Ok(Self { conn })
 	}
 
-	pub fn load(&self) -> Result<HashMap<PathBuf, Record>> {
-		let mut stmt = self.conn.prepare(
+	/// Rows for files under `roots`, with their embeddings only when
+	/// `embeds` is set.
+	pub fn load(
+		&self,
+		roots: &[PathBuf],
+		embeds: bool,
+	) -> Result<HashMap<PathBuf, Record>> {
+		let embed = if embeds { "embed" } else { "NULL" };
+		let mut stmt = self.conn.prepare(&format!(
 			"SELECT path, size, mtime, hash, phash, width, height,
-				duration, codec, bitrate, embed, failed FROM files",
-		)?;
-		let rows = stmt.query_map([], |r| {
-			let path: Vec<u8> = r.get(0)?;
-			let hash: Option<Vec<u8>> = r.get(3)?;
-			let width: Option<u32> = r.get(5)?;
-			let embed: Option<Vec<u8>> = r.get(10)?;
-			let info = match width {
-				Some(width) => Some(Info {
-					width,
-					height: r.get(6)?,
-					duration: r.get(7)?,
-					codec: r.get(8)?,
-					bitrate: r.get::<_, i64>(9)? as u64,
-				}),
-				None => None,
-			};
-			let rec = Record {
-				size: r.get::<_, i64>(1)? as u64,
-				mtime: r.get(2)?,
-				hash: hash.and_then(|h| h.try_into().ok()),
-				phash: r.get::<_, Option<i64>>(4)?
-					.map(|p| p as u64),
-				info,
-				embed: embed.map(|b| {
-					b.as_chunks::<2>()
-						.0
-						.iter()
-						.map(|v| f16::from_le_bytes(*v))
-						.collect()
-				}),
-				failed: r.get(11)?,
-			};
-			Ok((PathBuf::from(OsStr::from_bytes(&path)), rec))
-		})?;
-		Ok(rows.collect::<rusqlite::Result<_>>()?)
+				duration, codec, bitrate, {embed}, failed
+			FROM files WHERE path = ?1 OR path > ?2 AND path < ?3",
+		))?;
+		let mut out = HashMap::new();
+		for root in roots {
+			// Everything below a directory sorts between "dir/" and
+			// "dir0", '0' being the byte after '/'.
+			let root = key(root);
+			let dir = root.strip_suffix(b"/").unwrap_or(root);
+			let (from, to) =
+				([dir, b"/"].concat(), [dir, b"0"].concat());
+			let rows =
+				stmt.query_map(params![root, from, to], row)?;
+			for r in rows {
+				let (path, rec) = r?;
+				out.insert(path, rec);
+			}
+		}
+		Ok(out)
 	}
 
+	/// Saves rows, keeping the embedding already stored for a file that is
+	/// unchanged but was loaded without it.
 	pub fn store<'a>(
 		&mut self,
 		items: impl IntoIterator<Item = (&'a Path, &'a Record)>,
@@ -147,8 +139,26 @@ impl Cache {
 		let tx = self.conn.transaction()?;
 		{
 			let mut stmt = tx.prepare_cached(
-				"INSERT OR REPLACE INTO files VALUES
-				(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+				"INSERT INTO files (path, size, mtime, hash, phash,
+					width, height, duration, codec, bitrate,
+					embed, failed)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+					?11, ?12)
+				ON CONFLICT (path) DO UPDATE SET
+					hash = excluded.hash,
+					phash = excluded.phash,
+					width = excluded.width,
+					height = excluded.height,
+					duration = excluded.duration,
+					codec = excluded.codec,
+					bitrate = excluded.bitrate,
+					embed = iif(size = excluded.size
+						AND mtime = excluded.mtime,
+						ifnull(excluded.embed, embed),
+						excluded.embed),
+					failed = excluded.failed,
+					size = excluded.size,
+					mtime = excluded.mtime",
 			)?;
 			for (path, r) in items {
 				let info = r.info.as_ref();
@@ -178,27 +188,53 @@ impl Cache {
 		Ok(())
 	}
 
-	/// Drops rows for files under `roots` that the walk no longer found.
-	pub fn prune(
+	/// Drops the rows for files that no longer exist.
+	pub fn forget(
 		&mut self,
-		cached: &HashMap<PathBuf, Record>,
-		roots: &[PathBuf],
-		seen: &std::collections::HashSet<&Path>,
+		paths: impl IntoIterator<Item = PathBuf>,
 	) -> Result<()> {
 		let tx = self.conn.transaction()?;
 		{
 			let mut stmt = tx
 				.prepare("DELETE FROM files WHERE path = ?1")?;
-			for path in cached.keys() {
-				let under = roots
-					.iter()
-					.any(|r| path.starts_with(r));
-				if under && !seen.contains(path.as_path()) {
-					stmt.execute([key(path)])?;
-				}
+			for path in paths {
+				stmt.execute([key(&path)])?;
 			}
 		}
 		tx.commit()?;
 		Ok(())
 	}
+}
+
+fn row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Record)> {
+	let path: Vec<u8> = r.get(0)?;
+	let hash: Option<Vec<u8>> = r.get(3)?;
+	let width: Option<u32> = r.get(5)?;
+	let embed: Option<Vec<u8>> = r.get(10)?;
+	let info = match width {
+		Some(width) => Some(Info {
+			width,
+			height: r.get(6)?,
+			duration: r.get(7)?,
+			codec: r.get(8)?,
+			bitrate: r.get::<_, i64>(9)? as u64,
+		}),
+		None => None,
+	};
+	let rec = Record {
+		size: r.get::<_, i64>(1)? as u64,
+		mtime: r.get(2)?,
+		hash: hash.and_then(|h| h.try_into().ok()),
+		phash: r.get::<_, Option<i64>>(4)?.map(|p| p as u64),
+		info,
+		embed: embed.map(|b| {
+			b.as_chunks::<2>()
+				.0
+				.iter()
+				.map(|v| f16::from_le_bytes(*v))
+				.collect()
+		}),
+		failed: r.get(11)?,
+	};
+	Ok((PathBuf::from(OsStr::from_bytes(&path)), rec))
 }

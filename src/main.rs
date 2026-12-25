@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +15,7 @@ use doppel::analyse::{self, Options};
 use doppel::cache::{Cache, Info, Record};
 use doppel::group::{self, Group, Link};
 use doppel::model::Dino;
-use doppel::scan::{self, Kind};
+use doppel::scan::{self, Kind, Walk};
 use doppel::tui;
 
 /// Find duplicate and near-duplicate images and videos.
@@ -219,22 +218,23 @@ fn main() -> Result<()> {
 			.with_context(|| format!("{}", p.display()))?;
 		roots.push(p);
 	}
-	let entries = scan::walk(&roots);
+	let Walk { entries, missed } = scan::walk(&roots);
+	for (path, why) in &missed {
+		eprintln!("{}: {why}", path.display());
+	}
 	let mut cache = Cache::open(&cache_dir()?.join("cache.sqlite"))?;
-	let cached = cache.load()?;
+	let mut cached = cache.load(&roots, !args.exact)?;
 	let mut records: Vec<Record> = entries
 		.iter()
-		.map(|e| match cached.get(&e.path) {
-			Some(r) if r.size == e.size && r.mtime == e.mtime => {
-				r.clone()
-			}
+		.map(|e| match cached.remove(&e.path) {
+			Some(r) if r.size == e.size && r.mtime == e.mtime => r,
 			_ => Record::fresh(e.size, e.mtime),
 		})
 		.collect();
-	let seen: HashSet<&Path> =
-		entries.iter().map(|e| e.path.as_path()).collect();
-	cache.prune(&cached, &roots, &seen)?;
-	drop(cached);
+	// What is left are files the walk no longer found.
+	cache.forget(cached.into_keys().filter(|path| {
+		!missed.iter().any(|(m, _)| path.starts_with(m))
+	}))?;
 
 	let model = match &device {
 		Some(dev) => Some(Dino::load(&weights()?, dev)?),

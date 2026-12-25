@@ -77,42 +77,80 @@ fn mtime(md: &Metadata) -> i64 {
 	md.mtime() * 1_000_000_000 + md.mtime_nsec()
 }
 
+pub struct Walk {
+	pub entries: Vec<Entry>,
+	/// Paths that could not be read, or roots with nothing in them (an
+	/// unmounted drive, say), and why. Files under them may still exist.
+	pub missed: Vec<(PathBuf, String)>,
+}
+
 /// Walks every root in parallel. Hidden directories (including Trash) are
 /// skipped, symlinks are not followed, and hardlinks to an already-seen
 /// inode are dropped since removing them frees nothing.
-pub fn walk(roots: &[PathBuf]) -> Vec<Entry> {
-	let paths: Vec<PathBuf> = roots
-		.iter()
-		.flat_map(|root| {
-			jwalk::WalkDir::new(root)
-				.skip_hidden(true)
-				.follow_links(false)
-				.into_iter()
-				.filter_map(Result::ok)
-				.filter(|e| e.file_type().is_file())
-				.map(|e| e.path())
-				.filter(|p| kind_of(p).is_some())
-		})
-		.collect();
-	let stats: Vec<_> = paths
+pub fn walk(roots: &[PathBuf]) -> Walk {
+	let mut found = Vec::new();
+	let mut missed = Vec::new();
+	for root in roots {
+		let before = found.len();
+		let mut miss = |e: &jwalk::Error| {
+			let path = e.path().unwrap_or(root).to_path_buf();
+			missed.push((path, e.to_string()));
+		};
+		let walk = jwalk::WalkDir::new(root)
+			.skip_hidden(true)
+			.follow_links(false);
+		for e in walk {
+			let e = match e {
+				Ok(e) => e,
+				Err(e) => {
+					miss(&e);
+					continue;
+				}
+			};
+			// A directory that cannot be listed is still yielded.
+			let unread = e.read_children.as_ref();
+			if let Some(e) = unread.and_then(|r| r.error()) {
+				miss(e);
+			}
+			if !e.file_type().is_file() {
+				continue;
+			}
+			let path = e.path();
+			if let Some(kind) = kind_of(&path) {
+				found.push((path, kind));
+			}
+		}
+		if found.len() == before {
+			let why = "no images or videos found".to_owned();
+			missed.push((root.clone(), why));
+		}
+	}
+	let stats: Vec<_> = found
 		.into_par_iter()
-		.filter_map(|path| {
-			let md = std::fs::symlink_metadata(&path).ok()?;
-			Some((path, md))
+		.map(|(path, kind)| {
+			let md = std::fs::symlink_metadata(&path);
+			(path, kind, md)
 		})
 		.collect();
 	let mut inodes = HashSet::new();
-	let mut out = Vec::new();
-	for (path, md) in stats {
+	let mut entries = Vec::new();
+	for (path, kind, md) in stats {
+		let md = match md {
+			Ok(md) => md,
+			Err(e) => {
+				missed.push((path, e.to_string()));
+				continue;
+			}
+		};
 		if md.len() == 0 || !inodes.insert((md.dev(), md.ino())) {
 			continue;
 		}
-		out.push(Entry {
-			kind: kind_of(&path).unwrap(),
+		entries.push(Entry {
+			kind,
 			size: md.len(),
 			mtime: mtime(&md),
 			path,
 		});
 	}
-	out
+	Walk { entries, missed }
 }
