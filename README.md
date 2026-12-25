@@ -161,7 +161,7 @@ from merging into one huge group.
 These figures come from a synthetic test corpus, not real photo libraries:
 72,340 images (45,670 COCO photos plus edited copies of 6,000 of them) and
 94 videos cut from Blender open movies, 13 GB in total. On a Ryzen 7 9700X
-with an RX 7800 XT, the first run took 246 seconds and a repeat run took 17.
+with an RX 7800 XT, the first run took 219 seconds and a repeat run took 2.3.
 
 | | Precision | Recall | Near-copy recall |
 | --- | --- | --- | --- |

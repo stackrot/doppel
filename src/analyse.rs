@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,12 +25,16 @@ pub struct Options {
 	pub vaapi: bool,
 	/// ffmpeg decoders on the VCN engines (when `vaapi`).
 	pub video_jobs: usize,
-	/// Extra software decoders, so idle cores help once images are done.
+	/// Extra software decoders: the VCN engines alone keep neither the
+	/// cores nor the model busy.
 	pub cpu_video_jobs: usize,
 	pub hash_jobs: usize,
 }
 
 const GPU_WORKERS: usize = 2;
+/// How long to wait for a batch to fill. A batch takes the GPU as long with one
+/// picture in it as with BATCH, and video frames only trickle in.
+const LINGER: Duration = Duration::from_millis(500);
 /// Results are cached whenever this many are waiting, or this long has
 /// passed, so an interrupted run loses little.
 const FLUSH: usize = 512;
@@ -127,6 +131,7 @@ pub fn run(
 		.num_threads(opts.hash_jobs)
 		.build()?;
 	let loaded: OnceLock<Result<Dino>> = OnceLock::new();
+	let queued = Mutex::new(job_rx);
 	let model = &loaded;
 	let hopeless = || matches!(model.get(), Some(Err(_)));
 	thread::scope(|s| {
@@ -147,8 +152,9 @@ pub fn run(
 			let ready =
 				move || model.get_or_init(load).as_ref().ok();
 			for _ in 0..GPU_WORKERS {
-				let (rx, tx) = (job_rx.clone(), ev_tx.clone());
-				s.spawn(move || gpu(ready, rx, tx, progress));
+				let tx = ev_tx.clone();
+				let jobs = &queued;
+				s.spawn(move || gpu(ready, jobs, tx, progress));
 			}
 			let (tx, jobs) = (ev_tx.clone(), job_tx.clone());
 			s.spawn(move || {
@@ -193,7 +199,7 @@ pub fn run(
 				});
 			}
 		}
-		drop((ev_tx, job_tx, job_rx));
+		drop((ev_tx, job_tx));
 		collect(entries, records, cache, ev_rx, progress)
 	});
 	match loaded.into_inner() {
@@ -271,52 +277,59 @@ fn analyse_video(
 	tx.send(ev).ok();
 }
 
-/// Gathers jobs into fixed-size batches (padding the tail) so the GPU
-/// kernels are autotuned once and reused.
+/// Takes up to BATCH jobs, or `None` once there are no more to come. One worker
+/// at a time, or they would share out the few there are.
+fn gather(jobs: &Mutex<Receiver<Job>>) -> Option<Vec<Job>> {
+	let jobs = jobs.lock().unwrap();
+	let mut batch = Vec::with_capacity(BATCH);
+	batch.push(jobs.recv().ok()?);
+	let until = Instant::now() + LINGER;
+	while batch.len() < BATCH {
+		match jobs.recv_deadline(until) {
+			Ok(j) => batch.push(j),
+			Err(_) => break,
+		}
+	}
+	Some(batch)
+}
+
+/// Embeds jobs in fixed-size batches (padding the tail) so the GPU kernels are
+/// autotuned once and reused.
 fn gpu<'a>(
 	ready: impl Fn() -> Option<&'a Dino>,
-	jobs: Receiver<Job>,
+	jobs: &Mutex<Receiver<Job>>,
 	tx: Sender<Event>,
 	progress: &Progress,
 ) {
-	fn push(j: Job, owners: &mut Vec<usize>, buf: &mut Vec<f16>) {
-		owners.push(j.owner);
-		buf.extend_from_slice(&j.patches);
-	}
-	let mut owners = Vec::with_capacity(BATCH);
-	let mut buf = Vec::with_capacity(BATCH * TOKENS * PATCH_LEN);
-	while let Ok(first) = jobs.recv() {
+	while let Some(batch) = gather(jobs) {
 		let Some(model) = ready() else {
+			// Decoders may be waiting for room before they see that
+			// it's hopeless.
+			jobs.lock().unwrap().iter().for_each(drop);
 			return;
 		};
-		push(first, &mut owners, &mut buf);
-		while owners.len() < BATCH {
-			match jobs.recv_timeout(Duration::from_millis(20)) {
-				Ok(j) => push(j, &mut owners, &mut buf),
-				Err(_) => break,
-			}
+		let mut input = Vec::with_capacity(BATCH * TOKENS * PATCH_LEN);
+		for j in &batch {
+			input.extend_from_slice(&j.patches);
 		}
-		buf.resize(BATCH * TOKENS * PATCH_LEN, f16::ZERO);
-		let input = std::mem::replace(
-			&mut buf,
-			Vec::with_capacity(BATCH * TOKENS * PATCH_LEN),
-		);
+		input.resize(BATCH * TOKENS * PATCH_LEN, f16::ZERO);
 		match model.embed(input, BATCH) {
 			Ok(out) => {
-				for (k, owner) in owners.drain(..).enumerate() {
-					let row = out[k * DIM..(k + 1) * DIM]
-						.to_vec();
-					tx.send(Event::Embedded(owner, row))
+				for (j, row) in batch
+					.iter()
+					.zip(out.as_chunks::<DIM>().0)
+				{
+					let row = row.to_vec();
+					tx.send(Event::Embedded(j.owner, row))
 						.ok();
 				}
 			}
+			// Left pending, so nothing is cached and the next run
+			// retries.
 			Err(e) => {
-				// Left pending, so nothing is cached and the next
-				// run retries.
 				progress.note(format!(
 					"GPU batch failed: {e:#}"
 				));
-				owners.clear();
 			}
 		}
 	}
@@ -482,6 +495,29 @@ mod tests {
 		assert!(records[1].failed);
 		let rows = cache.load(&["/r".into()], true).unwrap();
 		assert!(!rows.contains_key(&entries[1].path));
+	}
+
+	#[test]
+	fn batches_fill_even_when_frames_trickle_in() {
+		let (tx, rx) = bounded(BATCH * 2);
+		let job = |owner| Job {
+			owner,
+			patches: Vec::new(),
+		};
+		let rx = Mutex::new(rx);
+		thread::scope(|s| {
+			s.spawn(move || {
+				for i in 0..BATCH + 3 {
+					thread::sleep(Duration::from_millis(2));
+					tx.send(job(i)).unwrap();
+				}
+			});
+			let sizes: Vec<usize> =
+				std::iter::from_fn(|| gather(&rx))
+					.map(|b| b.len())
+					.collect();
+			assert_eq!(sizes, [BATCH, 3]);
+		});
 	}
 
 	#[test]

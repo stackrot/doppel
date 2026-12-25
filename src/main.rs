@@ -44,9 +44,10 @@ struct Args {
 	/// Number of video decoders (VAAPI unless --no-vaapi).
 	#[arg(long, default_value_t = 4)]
 	video_jobs: usize,
-	/// Number of extra CPU video decoders.
-	#[arg(long, default_value_t = 2)]
-	cpu_video_jobs: usize,
+	/// Number of extra CPU video decoders [default: a third of the CPU
+	/// threads].
+	#[arg(long)]
+	cpu_video_jobs: Option<usize>,
 	/// Number of hashing threads [default: CPU threads].
 	#[arg(long)]
 	hash_jobs: Option<usize>,
@@ -65,7 +66,9 @@ impl Args {
 			options: Options {
 				vaapi: !self.no_vaapi,
 				video_jobs: self.video_jobs.max(1),
-				cpu_video_jobs: self.cpu_video_jobs,
+				cpu_video_jobs: self
+					.cpu_video_jobs
+					.unwrap_or(threads / 3),
 				hash_jobs: self
 					.hash_jobs
 					.unwrap_or(threads)
