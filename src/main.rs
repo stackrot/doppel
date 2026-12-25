@@ -220,7 +220,7 @@ fn main() -> Result<()> {
 	}
 	let Walk { entries, missed } = scan::walk(&roots);
 	for (path, why) in &missed {
-		eprintln!("{}: {why}", path.display());
+		eprintln!("{path:?}: {}", why.escape_debug());
 	}
 	let mut cache = Cache::open(&cache_dir()?.join("cache.sqlite"))?;
 	let mut cached = cache.load(&roots, !args.exact)?;
@@ -262,8 +262,11 @@ fn main() -> Result<()> {
 	drop(model);
 	for (e, r) in entries.iter().zip(&records) {
 		if r.failed {
-			let path = e.path.display();
-			eprintln!("skipped, could not be decoded: {path}");
+			// Quoted, so a name can't send the terminal commands.
+			eprintln!(
+				"skipped, could not be decoded: {:?}",
+				e.path
+			);
 		}
 	}
 	let t = group::Thresholds {
