@@ -132,7 +132,8 @@ same detail in every small block of a copy up to 1024 pixels across. That
 separates most invoices, forms and screenshots that share a layout, down to
 a changed date. A change can still go unseen when its text is too small to
 read at that size, or when one copy is a thumbnail. Animations are compared
-at eight moments and must run for the same time. Videos need the same known
+at eight moments and must run for the same time. TIFFs with several pages
+are never near, since only the first is read. Videos need the same known
 length and matching thumbnails of every sampled frame. If little moves in
 them, as with a fixed camera or a screen recording, eight larger frames must
 match too, but anything brief or small between those can be missed. Blank

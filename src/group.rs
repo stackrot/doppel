@@ -220,11 +220,17 @@ fn maybe_near(a: &Record, b: &Record) -> bool {
 	};
 	let animated =
 		|r: &Record| r.info.as_ref().is_some_and(|i| i.frames > 1);
+	let paged = |r: &Record| {
+		r.info.as_ref()
+			.is_some_and(|i| i.frames != 1 && i.duration <= 0.0)
+	};
 	(x ^ y).count_ones() <= NEAR_PHASH
 		// Blank pictures are alike whatever they were meant to show.
 		&& !(a.flat && b.flat)
 		&& animated(a) == animated(b)
 		&& same_length(a, b, 0.1)
+		// Only the first page of several has been looked at.
+		&& !paged(a)
 		// Byte-identical files are linked already.
 		&& (a.hash.is_none() || a.hash != b.hash)
 }
@@ -726,6 +732,9 @@ mod tests {
 		assert!(!maybe_near(&still, &run(2.0)));
 		assert!(maybe_near(&run(2.0), &run(2.0)));
 		assert!(!maybe_near(&run(2.0), &run(4.0)));
+		// Pages of a TIFF, which have no length.
+		assert!(!maybe_near(&run(0.0), &run(0.0)));
+		assert!(!maybe_near(&still, &run(0.0)));
 	}
 
 	#[test]

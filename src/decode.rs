@@ -57,6 +57,8 @@ pub struct Decoded {
 	pub phash: u64,
 	pub width: u32,
 	pub height: u32,
+	/// Also the pages of a TIFF, of which only the first is read, or 0 if
+	/// they can't be counted.
 	pub frames: u32,
 	/// Seconds an animation runs for, 0 for a still.
 	pub duration: f64,
@@ -315,6 +317,9 @@ fn load(
 	short: u32,
 ) -> Result<(Loaded, Option<Orientation>)> {
 	let (mut img, oriented) = decode(path, bytes, short)?;
+	if image::guess_format(bytes).ok() == Some(ImageFormat::Tiff) {
+		img.count = tiff(bytes).map_or(0, |t| t.1);
+	}
 	let turn = orientation(bytes).filter(|_| !oriented);
 	if let Some(o) = turn {
 		for f in &mut img.frames {
