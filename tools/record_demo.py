@@ -1,16 +1,18 @@
 """Record the README demo GIF.
 
-Runs kitty in a headless cage session, so nothing appears on screen, types
-a doppel session through kitty's remote control, records it with
-wf-recorder and encodes it with gifski. The analysis part is sped up. Needs
-cage, kitty, wf-recorder, ffmpeg and gifski. LIBRARY must contain Photos/
-and Videos/; marked files from the first group end up in the Trash.
+Runs doppel in a headless cage session, so nothing appears on screen, presses
+keys with wtype, records it with wf-recorder and encodes it with gifski. The
+scan is sped up. Needs cage, wtype, wf-recorder, ffmpeg and gifski. LIBRARY
+must contain Photos/ and Videos/; marked files from the first group end up in
+LIBRARY/../data/Trash.
 
 python -I tools/record_demo.py LIBRARY OUT.gif
 """
 
 import os
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,10 +22,12 @@ from pathlib import Path
 SPEEDUP = 4
 FPS = 15
 WIDTH = 1280
+# Seconds before the window is up.
+OPENING = 0.8
 
 
 def running(pid):
-	"""Whether pid is alive. kitty inherits the recorder from the launch
+	"""Whether pid is alive. doppel inherits the recorder from the launch
 	script and never reaps it, so a finished recorder stays a zombie."""
 	try:
 		stat = Path(f"/proc/{pid}/stat").read_text()
@@ -35,23 +39,27 @@ def running(pid):
 def main():
 	lib, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 	work = Path(tempfile.mkdtemp(prefix="doppel-demo-"))
-	sock = work / "kitty.sock"
 	raw = work / "raw.mkv"
 	cache = work / "cache"
 	(cache / "doppel").mkdir(parents=True)
-	weights = Path.home() / ".cache/doppel/dinov2-base.safetensors"
+	# Tuned GPU kernels, so that the scan shown is an ordinary one.
+	own = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+	kernels = own / "doppel/kernels"
+	if kernels.exists():
+		shutil.copytree(kernels, cache / "doppel/kernels")
+	weights = (own / "doppel/dinov2-base.safetensors").resolve()
 	if weights.exists():
 		(cache / "doppel" / weights.name).symlink_to(weights)
 	inner = work / "inner.sh"
 	inner.write_text(f"""#!/bin/sh
+echo "$WAYLAND_DISPLAY" > '{work}/display'
 date +%s.%N > '{work}/rec.start'
 wf-recorder -y -r {FPS * 2} -f '{raw}' -c libx264 -p crf=10 \\
 	-p preset=veryfast >/dev/null 2>&1 &
 echo $! > '{work}/rec.pid'
-exec kitty --listen-on 'unix:{sock}' -o allow_remote_control=socket-only \\
-	-o font_size=11 -o cursor_blink_interval=0 \\
-	-o confirm_os_window_close=0 --directory '{lib}' \\
-	env XDG_CACHE_HOME='{cache}' PS1='$ ' bash --norc --noprofile
+cd '{lib}'
+XDG_CACHE_HOME='{cache}' XDG_DATA_HOME='{lib.parent}/data' \\
+	exec doppel Photos Videos
 """)
 	inner.chmod(0o755)
 	env = dict(os.environ, WLR_BACKENDS="headless",
@@ -61,41 +69,42 @@ exec kitty --listen-on 'unix:{sock}' -o allow_remote_control=socket-only \\
 	cage = subprocess.Popen(["cage", "-d", "--", str(inner)], env=env,
 		stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-	def kitty(*args):
-		return subprocess.run(["kitty", "@", "--to", f"unix:{sock}", *args],
-			capture_output=True, text=True).stdout
-
-	def wait_for(needle, timeout):
-		end = time.time() + timeout
-		while time.time() < end:
-			if sock.exists() and needle in kitty("get-text"):
-				return
-			time.sleep(0.1)
-		raise SystemExit(f"timed out waiting for {needle!r}")
-
-	def key(k, pause):
-		kitty("send-key", k)
+	def key(name, pause):
+		display = (work / "display").read_text().strip()
+		subprocess.run(["wtype", "-k", name], check=True,
+			env=dict(env, WAYLAND_DISPLAY=display))
 		time.sleep(pause)
 
-	wait_for("$", 30)
-	time.sleep(1.5)
-	start = time.time()
-	time.sleep(0.8)
-	for ch in "doppel Photos Videos":
-		kitty("send-text", ch)
-		time.sleep(0.07)
-	time.sleep(0.4)
-	key("enter", 0)
-	analysis = time.time()
-	wait_for("groups", 300)
-	tui = time.time()
-	time.sleep(3.5)
+	def scanned():
+		"""Whether the results are in: the last thing a scan does is
+		compare pictures, and it saves what it finds."""
+		db = cache / "doppel/cache.sqlite"
+		if not db.exists():
+			return False
+		with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as c:
+			try:
+				return c.execute("SELECT count(*) FROM pairs"
+					).fetchone()[0] > 0
+			except sqlite3.OperationalError:
+				return False
+
+	give_up = time.time() + 300
+	while not scanned():
+		if time.time() > give_up:
+			raise SystemExit("timed out waiting for the scan")
+		time.sleep(0.05)
+	review = time.time() + 0.5
+	time.sleep(3.0)
+	# The first key only introduces the virtual keyboard.
+	key("Shift_L", 1.0)
 	for k, pause in [
-		("down", 1.6), ("down", 1.6), ("down", 1.6),
-		("right", 2.6), ("down", 1.4), ("down", 1.4), ("down", 1.4),
-		("down", 1.6), ("right", 2.4), ("down", 1.4), ("down", 1.6),
-		("end", 2.6), ("down", 1.6), ("home", 2.0),
-		("t", 2.0), ("y", 2.6), ("q", 1.5),
+		("Down", 1.6), ("Down", 1.6),
+		("Right", 2.4), ("Down", 1.4), ("Down", 1.4),
+		("Right", 2.4), ("Down", 1.6),
+		("End", 2.6), ("Down", 1.6), ("Home", 2.0),
+		("t", 2.0), ("Return", 2.6),
+		# Nothing is recorded while nothing changes, so end on a change.
+		("Down", 0.5),
 	]:
 		key(k, pause)
 	end = time.time()
@@ -112,21 +121,20 @@ exec kitty --listen-on 'unix:{sock}' -o allow_remote_control=socket-only \\
 	cage.wait(timeout=10)
 
 	rec = float((work / "rec.start").read_text())
-	a, b, c, d = (start - rec, analysis - rec + 0.5, tui - rec, end - rec)
+	a, b, c = OPENING, review - rec, end - rec
 	cut = work / "cut.mp4"
 	subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(raw),
 		"-filter_complex",
-		f"[0:v]trim={a}:{b},setpts=PTS-STARTPTS[x];"
-		f"[0:v]trim={b}:{c},setpts=(PTS-STARTPTS)/{SPEEDUP}[y];"
-		f"[0:v]trim={c}:{d},setpts=PTS-STARTPTS[z];"
-		f"[x][y][z]concat=n=3:v=1,fps={FPS}[v]",
+		f"[0:v]trim={a}:{b},setpts=(PTS-STARTPTS)/{SPEEDUP}[x];"
+		f"[0:v]trim={b}:{c},setpts=PTS-STARTPTS[y];"
+		f"[x][y]concat=n=2:v=1,fps={FPS}[v]",
 		"-map", "[v]", "-c:v", "libx264", "-crf", "8", str(cut)],
 		check=True)
 	subprocess.run(["gifski", "--quiet", "--fps", str(FPS), "--width",
 		str(WIDTH), "--quality", "90", "--motion-quality", "100",
 		"--lossy-quality", "100", "-o", str(out), str(cut)], check=True)
 	print(f"{out} ({out.stat().st_size / 2**20:.1f} MiB), "
-		f"analysis {c - b:.0f} s shown at {SPEEDUP}x; work files in {work}")
+		f"scan of {b - a:.0f} s shown at {SPEEDUP}x; work files in {work}")
 
 
 if __name__ == "__main__":

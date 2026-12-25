@@ -3,13 +3,13 @@
 doppel finds duplicate images and videos on Linux, including copies that
 have been resized, re-encoded, cropped, filtered, watermarked or trimmed. It
 runs every stage in parallel so the CPU, GPU, video decoders and disks all
-stay busy, then opens a terminal screen where you review each group and send
-the copies you don't want to the Trash.
+stay busy, then shows you each group side by side so you can send the copies
+you don't want to the Trash.
 
 It needs a GPU with a Vulkan driver. There is no CUDA or ROCm dependency,
 so AMD cards work out of the box.
 
-![doppel scanning a small library, then reviewing groups of edited photos and re-encoded videos in kitty](docs/demo.gif)
+![doppel scanning a small library, then reviewing groups of edited photos and re-encoded videos in its window](docs/demo.gif)
 
 The demo runs on a small library built from the sample corpus described
 below. The scan is shown at four times its real speed.
@@ -32,16 +32,13 @@ with each of the clips inside it.
 - ffmpeg and ffprobe.
 - A VAAPI driver if you want video decoded on the GPU. Without one, doppel
   decodes on the CPU.
+- A Wayland or X11 desktop, and libxkbcommon.
 - libjpeg-turbo, SQLite and curl.
 - Rust 1.95 or newer to build it.
 
 Only one setup has been tested: an AMD RX 7800 XT with Mesa's RADV driver on
 CachyOS. NVIDIA and Intel GPUs should work through Vulkan but have not been
 tried.
-
-To see images in the review screen, use a terminal that supports the kitty
-graphics protocol or sixel, such as kitty, WezTerm, foot or Konsole. Other
-terminals show a coarse preview made of block characters.
 
 ## Install
 
@@ -60,24 +57,32 @@ The first run downloads the DINOv2 model weights (346 MB) into
 doppel ~/Pictures ~/Videos
 ```
 
+Run it without any folders and the window asks for them; you can also drop
+them onto it.
+
 doppel keeps what it learns about each file in `~/.cache/doppel/cache.sqlite`
 and only analyses new or changed files on later runs. It skips hidden
 directories (including the Trash), does not follow symlinks, and counts
 hardlinks to the same file once. Results are saved every few seconds, so an
 interrupted scan picks up where it stopped. Files that could not be decoded
-are listed at the end and tried again next time.
+are listed under "problems" and tried again next time.
 
 | Option | Effect |
 | --- | --- |
 | `-t, --threshold` | How alike two images must be to match, from 0 to 1 (default 0.70). Lower values catch heavier edits but also more look-alike photos. |
 | `--frame-threshold` | The same for video frames (default 0.60). |
 | `-e, --exact` | Only find byte-identical files. No decoding, no GPU. |
-| `--json` | Print the groups as JSON instead of opening the review screen. `keep` is false for the files the review screen would mark. A name that isn't valid UTF-8 also gets a `path_bytes` array. |
+| `--json` | Print the groups as JSON instead of opening the window. `keep` is false for the files the window would mark. A name that isn't valid UTF-8 also gets a `path_bytes` array. |
 | `--no-vaapi` | Decode video on the CPU. |
 
 `doppel --help` lists the rest.
 
 ### Reviewing
+
+Groups are listed on the left. The best file of the selected group is shown
+next to the one you pick from the table below. Click Keep or Trash on a file
+to change it, and click a picture to open it in its default viewer. Every
+action has a key too:
 
 | Key | Action |
 | --- | --- |
@@ -86,16 +91,16 @@ are listed at the end and tried again next time.
 | Space | Mark or unmark a file |
 | `a` | Keep the best file, mark the rest |
 | `u` | Keep every file in the group |
-| `o` | Open the file in its default viewer |
+| `o` or Enter | Open the file in its default viewer |
 | `t` | Move the marked files in this group to the Trash |
-| `T` | Move every marked file to the Trash |
-| `q` | Quit |
+| Shift+`t` | Move every marked file to the Trash |
+| Ctrl+`q` | Quit |
 
-The suggested keeper is listed first with a star. In exact and near groups
+The suggested keeper is listed first. In exact and near groups
 it is the best file (undamaged, then most pixels, lossless, largest, oldest)
 and everything else starts marked. In similar groups it is the file the
 others were matched against, usually the original, and only spare copies of
-byte-identical files start marked; those share a letter in the `≡` column.
+byte-identical files start marked; those share a letter in the table.
 Images and videos with part of their data missing are labelled `damaged`.
 
 Files go to the freedesktop Trash, so you can restore them. doppel will not
@@ -113,7 +118,8 @@ moved or changed.
 | DINOv2 ViT-B/14 descriptors | GPU, through Vulkan with fp16 matrix units |
 | Comparing every file with every other | GPU |
 
-The GPU code uses [burn](https://burn.dev). On large libraries the model is
+The window is drawn with [GPUI](https://gpui.rs), and the GPU code uses
+[burn](https://burn.dev). On large libraries the model is
 the slowest stage and the other stages keep it busy. Running the model on the
 CPU as well was tried and added only 2%.
 
@@ -177,7 +183,7 @@ python -I tools/score.py ROOT out.json
 `tools/fit_prior.py` recomputes `assets/whiten-prior.bin` from a cache
 filled by running doppel on the corpus. `tools/make_demo.py` builds the demo
 library from the corpus, and `tools/record_demo.py` records the GIF above in
-a headless kitty session (it needs cage, wf-recorder and gifski).
+a headless session (it needs cage, wtype, wf-recorder and gifski).
 
 ## Licence
 

@@ -7,4 +7,15 @@ ignore = [
 	# paste is unmaintained. burn and cubecl use the macro at build time and
 	# still do as of burn 0.23.0-pre.2. Drop this when burn stops using it.
 	"RUSTSEC-2024-0436",
+	# ttf-parser is unmaintained. gpui 0.3 and the font libraries under it
+	# read fonts with it. Drop this when upgrading gpui if it has moved to
+	# skrifa.
+	"RUSTSEC-2026-0192",
+	# zvariant, zvariant_derive and zbus_names are unmaintained as crates of
+	# their own: zbus 6 took them in. gpui 0.3 reaches the desktop portals
+	# and screen readers through zbus 5. Drop these when upgrading gpui if
+	# it has moved to zbus 6.
+	"RUSTSEC-2026-0370",
+	"RUSTSEC-2026-0371",
+	"RUSTSEC-2026-0372",
 ]

@@ -1,9 +1,13 @@
 pub mod analyse;
 pub mod cache;
 pub mod decode;
+pub mod format;
 pub mod group;
+pub mod library;
 pub mod model;
+pub mod progress;
+pub mod review;
 pub mod scan;
 pub mod similar;
-pub mod tui;
+pub mod ui;
 pub mod video;

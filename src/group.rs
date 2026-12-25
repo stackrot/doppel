@@ -7,14 +7,13 @@ use std::os::unix::ffi::OsStrExt;
 use anyhow::Result;
 use burn_tensor::Device;
 use half::f16;
-use indicatif::MultiProgress;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::analyse;
 use crate::cache::{Cache, Record};
 use crate::decode::{self, Detail};
 use crate::model::DIM;
+use crate::progress::{Progress, Stage};
 use crate::scan::{Entry, Kind};
 use crate::similar;
 use crate::video;
@@ -41,6 +40,7 @@ impl Link {
 	}
 }
 
+#[derive(Clone)]
 pub struct Member {
 	pub entry: usize,
 	/// Link to the group's leader (for the leader, its strongest link).
@@ -51,6 +51,7 @@ pub struct Member {
 	pub set: Option<usize>,
 }
 
+#[derive(Clone)]
 pub struct Group {
 	pub kind: Kind,
 	/// Loosest link holding the group together.
@@ -97,14 +98,15 @@ pub fn build(
 	cache: &Cache,
 	device: Option<&Device>,
 	t: &Thresholds,
+	progress: &Progress,
 ) -> Result<Vec<Group>> {
 	let mut edges = exact_edges(records);
 	if let Some(dev) = device {
 		edges.extend(image_edges(
-			dev, entries, records, cache, t.image,
+			dev, entries, records, cache, t.image, progress,
 		)?);
 		edges.extend(video_edges(
-			dev, entries, records, cache, t.frame,
+			dev, entries, records, cache, t.frame, progress,
 		)?);
 	}
 	Ok(components(entries, records, &edges))
@@ -161,6 +163,7 @@ fn image_edges(
 	records: &[Record],
 	cache: &Cache,
 	threshold: f32,
+	progress: &Progress,
 ) -> Result<Vec<Edge>> {
 	let (ids, vecs, owners) = embedded(entries, records, Kind::Image);
 	let floor = threshold.min(PHASH_FLOOR);
@@ -191,7 +194,7 @@ fn image_edges(
 		})
 		.map(|(&pair, _)| pair)
 		.collect();
-	let near = same_picture(entries, records, cache, &maybe)?;
+	let near = same_picture(entries, records, cache, &maybe, progress)?;
 	let maybe: HashSet<(usize, usize)> = maybe.into_iter().collect();
 	// Heavy downscales or blur lower the embedding similarity of what is
 	// plainly the same picture; an agreeing pHash vouches for those, and
@@ -241,6 +244,7 @@ fn same_picture(
 	records: &[Record],
 	cache: &Cache,
 	pairs: &[(usize, usize)],
+	progress: &Progress,
 ) -> Result<HashSet<(usize, usize)>> {
 	let mut near = HashSet::new();
 	let mut todo = Vec::new();
@@ -264,8 +268,7 @@ fn same_picture(
 		parent[ra] = rb;
 	}
 	todo.sort_by_key(|&(a, b, _)| (find(&mut parent, a), a, b));
-	let mp = MultiProgress::new();
-	let bar = analyse::bar(&mp, "compare", todo.len());
+	progress.begin(Stage::Compare, todo.len(), todo.len() as u64);
 	let mut saving = true;
 	for chunk in todo.chunks(CHUNK) {
 		let files: HashSet<usize> =
@@ -297,9 +300,8 @@ fn same_picture(
 		// Only costs the next run time; saving results reports a
 		// broken cache.
 		saving = saving && cache.put_diffs(&known).is_ok();
-		bar.inc(chunk.len() as u64);
+		progress.add(Stage::Compare, chunk.len(), chunk.len() as u64);
 	}
-	mp.clear().ok();
 	Ok(near)
 }
 
@@ -350,6 +352,7 @@ fn video_edges(
 	records: &[Record],
 	cache: &Cache,
 	threshold: f32,
+	progress: &Progress,
 ) -> Result<Vec<Edge>> {
 	let (ids, vecs, owners) = embedded(entries, records, Kind::Video);
 	if ids.len() < 2 {
@@ -409,7 +412,7 @@ fn video_edges(
 		}
 		edges.push((ia, ib, link, short));
 	}
-	let near = same_picture(entries, records, cache, &still)?;
+	let near = same_picture(entries, records, cache, &still, progress)?;
 	let still: HashSet<(usize, usize)> = still.into_iter().collect();
 	for (a, b, link, _) in &mut edges {
 		let pair = (*a.min(b), *a.max(b));
