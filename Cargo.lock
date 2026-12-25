@@ -2755,6 +2755,7 @@ dependencies = [
  "burn-tensor",
  "clap",
  "crossbeam-channel",
+ "cubecl",
  "dirs 7.0.0",
  "fast_image_resize",
  "gpui",

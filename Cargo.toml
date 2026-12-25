@@ -13,9 +13,10 @@ categories = ["command-line-utilities", "multimedia"]
 [dependencies]
 anyhow = "1"
 blake3 = { version = "1.8", features = ["mmap", "rayon"] }
-burn-tensor = { version = "0.22", default-features = false, features = ["vulkan", "fusion", "autotune"] }
+burn-tensor = { version = "0.22", default-features = false, features = ["vulkan", "fusion", "autotune", "persistence"] }
 clap = { version = "4.6", features = ["derive"] }
 crossbeam-channel = "0.5"
+cubecl = { version = "0.11", default-features = false, features = ["persistence"] }
 dirs = "7"
 fast_image_resize = { version = "6.2", features = ["image"] }
 gpui = { version = "0.3", default-features = false, features = ["font-kit"] }

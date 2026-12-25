@@ -9,6 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use burn_tensor::wgpu::WgpuBackend;
 use burn_tensor::{Device, DeviceKind};
+use cubecl::config::cache::CacheConfig;
+use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
 use sha2::{Digest, Sha256};
 
 use crate::analyse::{self, Options};
@@ -133,9 +135,24 @@ fn list(
 	Ok((entries, records, cache))
 }
 
+/// Has the GPU library remember the kernels it compiled and which of them ran
+/// fastest. Working that out takes it far longer than most repeat scans. Left
+/// to itself it would look for settings in the current directory, and put the
+/// results there too inside a Cargo project.
+fn remember_kernels() -> Result<()> {
+	let mut config = CubeClRuntimeConfig::default();
+	config.environment.path =
+		CacheConfig::Directory(cache_dir()?.join("kernels"));
+	config.compilation.cache = true;
+	// Refused after the first scan, which has set it already.
+	CubeClRuntimeConfig::try_set(config);
+	Ok(())
+}
+
 /// The first discrete, else integrated, Vulkan GPU. Software rasterisers
 /// such as lavapipe are skipped: they would take hours.
 fn gpu() -> Result<Device> {
+	remember_kernels()?;
 	for kind in [DeviceKind::DiscreteGpu(0), DeviceKind::IntegratedGpu(0)] {
 		let dev = Device::wgpu_options()
 			.graphics_api(WgpuBackend::Vulkan)

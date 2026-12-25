@@ -49,7 +49,9 @@ cargo install --path .
 ```
 
 The first run downloads the DINOv2 model weights (346 MB) into
-`~/.cache/doppel/` and checks them against a pinned SHA-256.
+`~/.cache/doppel/` and checks them against a pinned SHA-256. It also spends
+about 20 seconds finding the fastest GPU kernels for your card, which later
+runs reuse.
 
 ## Usage
 
