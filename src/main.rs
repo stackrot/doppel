@@ -213,9 +213,7 @@ fn main() -> Result<()> {
 	};
 	let mut roots = Vec::new();
 	for p in &args.paths {
-		let p = p
-			.canonicalize()
-			.with_context(|| format!("{}", p.display()))?;
+		let p = p.canonicalize().with_context(|| format!("{p:?}"))?;
 		roots.push(p);
 	}
 	let Walk { entries, missed } = scan::walk(&roots);
