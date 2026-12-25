@@ -169,6 +169,8 @@ fn ffmpeg_still(path: &Path) -> Result<RgbImage> {
 			"1",
 			"-f",
 			"image2pipe",
+			"-pix_fmt",
+			"rgb24",
 			"-c:v",
 			"ppm",
 			"-",
