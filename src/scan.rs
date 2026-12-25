@@ -1,6 +1,7 @@
 //! Filesystem walk: finds image and video files under the given roots.
 
 use std::collections::HashSet;
+use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,19 @@ pub struct Entry {
 	pub kind: Kind,
 }
 
+impl Entry {
+	/// Whether the file on disk is still the one that was scanned.
+	pub fn unchanged(&self) -> bool {
+		std::fs::symlink_metadata(&self.path).is_ok_and(|md| {
+			md.len() == self.size && mtime(&md) == self.mtime
+		})
+	}
+}
+
+fn mtime(md: &Metadata) -> i64 {
+	md.mtime() * 1_000_000_000 + md.mtime_nsec()
+}
+
 /// Walks every root in parallel. Hidden directories (including Trash) are
 /// skipped, symlinks are not followed, and hardlinks to an already-seen
 /// inode are dropped since removing them frees nothing.
@@ -75,7 +89,7 @@ pub fn walk(roots: &[PathBuf]) -> Vec<Entry> {
 		out.push(Entry {
 			kind: kind_of(&path).unwrap(),
 			size: md.len(),
-			mtime: md.mtime() * 1_000_000_000 + md.mtime_nsec(),
+			mtime: mtime(&md),
 			path,
 		});
 	}

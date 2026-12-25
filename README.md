@@ -95,8 +95,10 @@ oldest) and everything else starts marked. In similar groups it is the file
 the others were matched against, usually the original, and only spare
 copies of byte-identical files start marked; those share a letter in the
 `≡` column.
-Files go to the freedesktop Trash, so you can restore them, and doppel will
-not empty a group completely.
+Files go to the freedesktop Trash, so you can restore them. doppel will not
+empty a group completely. It also checks the disk first, and leaves any
+marked file that has changed since the scan, or whose kept copy has been
+moved or changed.
 
 ## How it works
 

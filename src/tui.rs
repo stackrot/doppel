@@ -434,27 +434,53 @@ impl App<'_> {
 		self.prompt = Some(p);
 	}
 
+	/// Whether member `m` of group `g` can go: a file that stays must be
+	/// as it was scanned, and an identical one if any was to stay.
+	fn spare(&self, g: usize, m: usize) -> bool {
+		let members = &self.groups[g].members;
+		let set = members[m].set;
+		let stays = |same: bool| {
+			members.iter().zip(&self.marks[g]).filter(
+				move |(o, on)| !**on && (!same || o.set == set),
+			)
+		};
+		let same = set.is_some() && stays(true).next().is_some();
+		stays(same).any(|(o, _)| self.entries[o.entry].unchanged())
+	}
+
 	/// Trashes marked members of `groups`, skipping any group where every
-	/// copy is marked so at least one always survives.
+	/// copy is marked so at least one always survives, any file whose kept
+	/// copy is gone, and any that has changed since the scan.
 	fn trash(&mut self, groups: &[usize]) {
 		let (mut moved, mut skipped, mut failed) = (0, 0, 0);
+		let (mut lost, mut changed) = (0, 0);
 		for &g in groups {
 			if self.marks[g].iter().all(|&m| m) {
 				skipped += 1;
 				continue;
 			}
+			let spare: Vec<bool> = (0..self.marks[g].len())
+				.map(|m| self.marks[g][m] && self.spare(g, m))
+				.collect();
 			let mut keep = Vec::new();
 			let mut marks = Vec::new();
 			let members =
 				std::mem::take(&mut self.groups[g].members);
-			for (m, on) in members.into_iter().zip(&self.marks[g]) {
+			let on = self.marks[g].iter().zip(spare);
+			for (m, (on, spare)) in members.into_iter().zip(on) {
 				let e = &self.entries[m.entry];
-				if *on && trash::delete(&e.path).is_ok() {
+				if *on && !spare {
+					lost += 1;
+				} else if *on && !e.unchanged() {
+					changed += 1;
+				} else if *on && trash::delete(&e.path).is_ok()
+				{
 					moved += 1;
 					self.freed += e.size;
 					continue;
+				} else {
+					failed += *on as usize;
 				}
-				failed += *on as usize;
 				marks.push(*on);
 				keep.push(m);
 			}
@@ -476,6 +502,18 @@ impl App<'_> {
 			self.status += &format!(
 				", skipped {} with every file marked",
 				count(skipped, "group")
+			);
+		}
+		if lost > 0 {
+			self.status += &format!(
+				", left {} whose kept copy has changed or gone",
+				count(lost, "file")
+			);
+		}
+		if changed > 0 {
+			self.status += &format!(
+				", left {} changed since the scan",
+				count(changed, "file")
 			);
 		}
 		if failed > 0 {
