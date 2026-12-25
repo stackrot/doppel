@@ -64,8 +64,6 @@ pub struct Decoded {
 	pub duration: f64,
 	pub damaged: bool,
 	pub lossless: bool,
-	/// See `spread`.
-	pub spread: u8,
 }
 
 /// A picture file's frames, at no less than a requested size.
@@ -134,7 +132,6 @@ pub fn image(path: &Path) -> Result<Decoded> {
 		duration: img.duration,
 		damaged: img.damaged,
 		lossless: lossless(&bytes),
-		spread: img.frames.iter().map(spread).max().unwrap_or(0),
 	})
 }
 
@@ -153,6 +150,8 @@ pub struct Detail {
 	luma: GrayImage,
 	/// Luma, blue and red chroma of a THUMB x THUMB copy.
 	tint: Vec<[f32; 3]>,
+	/// See `spread`.
+	spread: f32,
 }
 
 /// The `Detail` of a picture, or of each of an animation's moments.
@@ -171,10 +170,13 @@ pub fn detail(img: RgbImage) -> Detail {
 	let tint = small.as_raw().as_chunks::<3>().0;
 	let tint = tint.iter().map(split).collect();
 	let (w, h) = img.dimensions();
-	let grey = DynamicImage::ImageRgb8(img).into_luma8();
+	let opts = ResizeOptions::new()
+		.resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+	let img = resize(&img, w.min(DETAIL), h.min(DETAIL), &opts);
 	Detail {
-		luma: scale(&grey, w.min(DETAIL), h.min(DETAIL)),
 		tint,
+		spread: spread(&img),
+		luma: DynamicImage::ImageRgb8(img).into_luma8(),
 	}
 }
 
@@ -202,7 +204,47 @@ pub fn difference(a: &[Detail], b: &[Detail]) -> f32 {
 		.fold(0.0, f32::max)
 }
 
+/// The widest gap between channels anywhere, 0 when all is grey. Softened, so
+/// that one noisy pixel counts for little.
+fn spread(img: &RgbImage) -> f32 {
+	let (w, h) = img.dimensions();
+	let mut widest = 0;
+	for y in 0..h {
+		let rows = [y.saturating_sub(1), y, (y + 1).min(h - 1)];
+		for x in 0..w {
+			let columns =
+				[x.saturating_sub(1), x, (x + 1).min(w - 1)];
+			let mut sum = [0u32; 3];
+			for (y, x) in rows
+				.iter()
+				.flat_map(|&y| columns.map(|x| (y, x)))
+			{
+				for (s, v) in sum
+					.iter_mut()
+					.zip(img.get_pixel(x, y).0)
+				{
+					*s += v as u32;
+				}
+			}
+			let [r, g, b] = sum;
+			widest = widest.max(r.max(g).max(b) - r.min(g).min(b));
+		}
+	}
+	widest as f32 / 9.0
+}
+
+/// Whether one picture has colour the other has lost. Compression weakens
+/// colours, but hardly ever by more than half.
+fn faded(a: &Detail, b: &Detail) -> bool {
+	const PLAIN: f32 = 12.0;
+	let (low, high) = (a.spread.min(b.spread), a.spread.max(b.spread));
+	high >= PLAIN && low * 2.2 <= high
+}
+
 fn differ(a: &Detail, b: &Detail) -> f32 {
+	if faded(a, b) {
+		return f32::INFINITY;
+	}
 	let tinted = |(a, b): (&[f32; 3], &[f32; 3])| {
 		(0..3).any(|c| (a[c] - b[c]).abs() > TINT)
 	};
@@ -636,15 +678,6 @@ fn tiff(bytes: &[u8]) -> Option<(bool, u32)> {
 		}
 	}
 	Some((lossless, pages))
-}
-
-/// The widest gap between a pixel's channels: 0 when all is grey.
-fn spread(img: &RgbImage) -> u8 {
-	let gap = |p: &image::Rgb<u8>| {
-		let [r, g, b] = p.0;
-		r.max(g).max(b) - r.min(g).min(b)
-	};
-	img.pixels().map(gap).max().unwrap_or(0)
 }
 
 fn orientation(bytes: &[u8]) -> Option<Orientation> {
@@ -1152,17 +1185,34 @@ mod tests {
 	}
 
 	#[test]
-	fn spots_a_little_colour() {
+	fn tells_a_grey_version_from_a_copy() {
 		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
 		let mut page = document(1);
-		let at = dir.path().join("a.jpg");
-		assert_eq!(save(page.clone(), &at).spread, 0);
-		for x in 500..800 {
-			for y in 1300..1308 {
-				page.put_pixel(x, y, Rgb([20, 40, 200]));
-			}
+		for (x, y) in (500..800).flat_map(|x| [(x, 1300), (x, 1301)]) {
+			page.put_pixel(x, y, Rgb([20, 40, 200]));
 		}
-		assert!(save(page, &at).spread > crate::group::TINTED);
+		save(page.clone(), &at("a.jpg"));
+		save(
+			DynamicImage::from(page.clone()).into_luma8(),
+			&at("g.png"),
+		);
+		save(page, &at("a.png"));
+		let limit = crate::group::NEAR_DIFF;
+		assert!(apart(&at("a.jpg"), &at("a.png")) <= limit);
+		assert!(apart(&at("a.jpg"), &at("g.png")) > limit);
+
+		// Compression can add colour to a pale tint, which is no loss.
+		let mut cream = document(1);
+		for p in cream.pixels_mut() {
+			p[2] = (p[2] as u32 * 231 / 255) as u8;
+		}
+		save(cream.clone(), &at("c.png"));
+		let f = std::fs::File::create(at("c.jpg")).unwrap();
+		image::codecs::jpeg::JpegEncoder::new_with_quality(f, 40)
+			.encode_image(&cream)
+			.unwrap();
+		assert!(apart(&at("c.png"), &at("c.jpg")) <= limit);
 	}
 
 	#[test]

@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::analyse;
-use crate::cache::{Cache, Info, Record};
+use crate::cache::{Cache, Record};
 use crate::decode::{self, Detail};
 use crate::model::DIM;
 use crate::scan::{Entry, Kind};
@@ -79,10 +79,8 @@ const SAME_SHOT: f32 = 0.98;
 /// Picture pairs decoded at a time.
 const CHUNK: usize = 128;
 
-/// `Record::spread` up to which an image is all greys, and above which it is
-/// plainly in colour.
-const GREY: u8 = 2;
-pub const TINTED: u8 = 24;
+/// Seconds by which copies of one video can differ in length.
+const ROUNDING: f64 = 0.5;
 
 type Edge = (usize, usize, Link, f32);
 
@@ -398,9 +396,7 @@ fn video_edges(
 		let mut link = Link::Similar;
 		if ca >= NEAR_COVER
 			&& cb >= NEAR_COVER
-			&& timed(&records[ia])
-			&& timed(&records[ib])
-			&& same_length(&records[ia], &records[ib], 1.0)
+			&& same_run(&records[ia], &records[ib])
 		{
 			let ta = thumbs(entries, records, cache, ia)?;
 			let tb = thumbs(entries, records, cache, ib)?;
@@ -445,6 +441,8 @@ fn same_footage(a: &[u8], b: &[u8]) -> bool {
 	let b = b.as_chunks::<{ decode::THUMB_LEN }>().0;
 	!a.is_empty()
 		&& !b.is_empty()
+		// Otherwise one stops short, whatever it states.
+		&& a.len().abs_diff(b.len()) <= 1
 		&& a.iter().zip(b).all(|(a, b)| same_thumb(a, b))
 }
 
@@ -459,10 +457,18 @@ fn is_static(thumbs: &[u8]) -> bool {
 	same.count() * 2 >= frames.len() - 1
 }
 
-/// Whether a video's length is known. Files written to a pipe or streamed
-/// live don't store one, and then nothing shows that two are the same.
-fn timed(r: &Record) -> bool {
-	r.info.as_ref().is_some_and(|i| i.duration > 0.0)
+/// Whether nothing suggests that one of two videos has more to it: both the
+/// length they state and the footage found in them agree. Where either is
+/// unknown there is no telling. Files written to a pipe or streamed live state
+/// none, and an unfinished download still states all of it.
+fn same_run(a: &Record, b: &Record) -> bool {
+	let (Some(a), Some(b)) = (&a.info, &b.info) else {
+		return false;
+	};
+	let agree = |a: f64, b: f64| {
+		a > 0.0 && b > 0.0 && (a - b).abs() <= ROUNDING
+	};
+	agree(a.duration, b.duration) && agree(a.footage, b.footage)
 }
 
 /// Lengths within 2%, or `slack` seconds.
@@ -655,55 +661,56 @@ pub fn reclaimable(entries: &[Entry], g: &Group) -> u64 {
 	g.members[1..].iter().map(|m| entries[m.entry].size).sum()
 }
 
-/// Best first: undamaged, most pixels, longest, lossless, then by `bulk`. A
-/// JPEG can outweigh the PNG it was made from, so size alone can't tell which
-/// copy is the better one. A grey file gets no credit for being lossless when
-/// another copy still has its colours.
+/// Best first: undamaged, most pixels, lossless, largest file, then by
+/// `older`. A JPEG can outweigh the PNG it was made from, so size alone can't
+/// tell which copy is the better one. Length doesn't come into it, as only
+/// videos that agree on it are near copies.
 fn sort_best_first(
 	entries: &[Entry],
 	records: &[Record],
 	members: &mut [Member],
 ) {
-	let tinted = members.iter().any(|m| records[m.entry].spread > TINTED);
-	let key = |i: usize| {
-		let info = records[i].info.clone().unwrap_or_default();
-		let faded = tinted && records[i].spread <= GREY;
-		(shape(&info), info.lossless && !faded)
+	let key = |m: &Member| {
+		let info = records[m.entry].info.clone().unwrap_or_default();
+		(
+			!info.damaged,
+			info.width as u64 * info.height as u64,
+			info.lossless,
+			entries[m.entry].size,
+		)
 	};
 	members.sort_by(|a, b| {
-		key(b.entry)
-			.cmp(&key(a.entry))
-			.then_with(|| bulk(entries, records, a.entry, b.entry))
+		key(b).cmp(&key(a))
+			.then_with(|| older(entries, a.entry, b.entry))
 	});
 }
 
-fn shape(info: &Info) -> (bool, u64, u64) {
-	(
-		!info.damaged,
-		info.width as u64 * info.height as u64,
-		(info.duration * 10.0) as u64,
-	)
+fn older(entries: &[Entry], a: usize, b: usize) -> Ordering {
+	let (a, b) = (&entries[a], &entries[b]);
+	let len = |e: &Entry| e.path.as_os_str().len();
+	a.mtime.cmp(&b.mtime).then(len(a).cmp(&len(b)))
 }
 
-/// Undamaged, most pixels, longest, highest bitrate, largest file, oldest,
-/// shortest path.
+/// For choosing a group's leader: undamaged, most pixels, longest, highest
+/// bitrate, largest file, then by `older`.
 fn bulk(entries: &[Entry], records: &[Record], a: usize, b: usize) -> Ordering {
 	let key = |i: usize| {
 		let info = records[i].info.clone().unwrap_or_default();
-		(shape(&info), info.bitrate, entries[i].size)
+		(
+			!info.damaged,
+			info.width as u64 * info.height as u64,
+			(info.duration * 10.0) as u64,
+			info.bitrate,
+			entries[i].size,
+		)
 	};
-	key(b).cmp(&key(a))
-		.then(entries[a].mtime.cmp(&entries[b].mtime))
-		.then(entries[a]
-			.path
-			.as_os_str()
-			.len()
-			.cmp(&entries[b].path.as_os_str().len()))
+	key(b).cmp(&key(a)).then_with(|| older(entries, a, b))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::cache::Info;
 
 	fn image(phash: u64) -> Record {
 		let info = Info {
@@ -816,15 +823,30 @@ mod tests {
 			g[0].members[0].entry
 		};
 		assert_eq!(kept(&records), 1);
-		// But a colour picture isn't given up for a grey copy.
-		records[0].spread = 90;
-		assert_eq!(kept(&records), 0);
-		// A tinted page's JPEG can look a little more colourful than it.
-		(records[0].spread, records[1].spread) = (25, 21);
-		assert_eq!(kept(&records), 1);
 		// More pixels still win.
 		records[0].info.as_mut().unwrap().width = 200;
 		assert_eq!(kept(&records), 0);
+	}
+
+	#[test]
+	fn videos_must_agree_on_their_length() {
+		let video = |duration, footage| {
+			let mut r = image(1);
+			let info = r.info.as_mut().unwrap();
+			(info.duration, info.footage) = (duration, footage);
+			r
+		};
+		let full = video(90.0, 60.0);
+		assert!(same_run(&full, &video(90.1, 60.1)));
+		// Less sound, less picture, or nothing known.
+		assert!(!same_run(&full, &video(60.0, 60.0)));
+		assert!(!same_run(&full, &video(90.0, 57.0)));
+		assert!(!same_run(&full, &video(90.0, 0.0)));
+		assert!(!same_run(&video(0.0, 60.0), &video(0.0, 60.0)));
+		// A file that states more than it holds.
+		let frames = |n| vec![100; n * decode::THUMB_LEN];
+		assert!(same_footage(&frames(20), &frames(19)));
+		assert!(!same_footage(&frames(20), &frames(18)));
 	}
 
 	#[test]

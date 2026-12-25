@@ -54,7 +54,6 @@ struct Pending {
 	info: Option<Info>,
 	phash: Option<u64>,
 	flat: bool,
-	spread: u8,
 	thumbs: Option<Vec<u8>>,
 	expected: Option<usize>,
 	embed: Vec<f16>,
@@ -231,7 +230,6 @@ fn analyse_image(e: &Entry, i: usize, tx: &Sender<Event>, jobs: &Sender<Job>) {
 		info: Some(info),
 		phash: Some(d.phash),
 		flat: d.samples.iter().all(|s| s.flat),
-		spread: d.spread,
 		..Default::default()
 	};
 	tx.send(Event::Decoded(i, done, d.samples.len())).ok();
@@ -394,7 +392,6 @@ fn collect(
 				(r.info, r.phash, r.embed) =
 					(p.info, p.phash, Some(p.embed));
 				(r.flat, r.thumbs) = (p.flat, p.thumbs);
-				r.spread = p.spread;
 				dirty.push(i);
 				progress(i).inc(1);
 			}

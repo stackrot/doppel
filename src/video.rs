@@ -94,12 +94,45 @@ pub fn probe(path: &Path) -> Result<Probe> {
 		// Lengths count from zero here, however late the file starts,
 		// and only the tag is sure to be the track's own.
 		let tag = stream["tags"]["DURATION"].as_str().and_then(clock);
-		info.duration = (info.duration - opens).max(0.0);
 		tag.map_or(stored, |t| t.min(stored)) - start
 	} else {
 		stored.min(info.duration - (start - opens))
 	};
+	let first = num(&v["packets"][0]["pts_time"]);
+	if let Some((first, end)) = first.zip(footage_end(path)) {
+		info.footage = end - first;
+	}
 	Ok(Probe { info, turn, track })
+}
+
+/// When the last frame ends. The stated length doesn't tell: it may include a
+/// late start, or sound that outlasts the picture. `None` where ffprobe can't
+/// go to the end, or finds no timestamps there.
+fn footage_end(path: &Path) -> Option<f64> {
+	// Past the end of anything, which leaves it at the last keyframe.
+	const END: &str = "999999%";
+	let out = Command::new("ffprobe")
+		.args(["-v", "error", "-select_streams", "v:0"])
+		.args(["-read_intervals", END, "-of", "csv=p=0"])
+		.args(["-show_entries", "packet=pts_time,duration_time"])
+		.arg(path)
+		.stdin(Stdio::null())
+		.stderr(Stdio::null())
+		.output()
+		.ok()?;
+	last_end(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The latest end among lines of "start,length", in no fixed order.
+fn last_end(packets: &str) -> Option<f64> {
+	packets.lines()
+		.filter_map(|line| {
+			let mut parts = line.split(',');
+			let start: f64 = parts.next()?.parse().ok()?;
+			let len = parts.next().and_then(|l| l.parse().ok());
+			Some(start + len.unwrap_or(0.0))
+		})
+		.reduce(f64::max)
 }
 
 /// Seconds in Matroska's HH:MM:SS.fraction.
@@ -302,6 +335,15 @@ mod tests {
 		assert_eq!(interval(&lasting(30.0)), 2.0);
 		let (a, b) = (lasting(7000.0), lasting(7001.5));
 		assert_eq!(interval(&a), interval(&b));
+	}
+
+	#[test]
+	fn finds_the_last_frame() {
+		// B-frames come out of order.
+		let packets = "9.0,0.5\n10.0,0.5\n9.5,0.5\nN/A,N/A\n";
+		assert_eq!(last_end(packets), Some(10.5));
+		assert_eq!(last_end("3.0,N/A\n"), Some(3.0));
+		assert_eq!(last_end(""), None);
 	}
 
 	#[test]
