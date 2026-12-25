@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use half::f16;
 use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
 use rayon::prelude::*;
@@ -30,7 +30,10 @@ pub struct Options {
 }
 
 const GPU_WORKERS: usize = 2;
+/// Results are cached whenever this many are waiting, or this long has
+/// passed, so an interrupted run loses little.
 const FLUSH: usize = 512;
+const FLUSH_EVERY: Duration = Duration::from_secs(5);
 
 enum Event {
 	Hashed(usize, [u8; 32]),
@@ -199,7 +202,7 @@ pub fn run(
 		}
 		drop((ev_tx, job_tx, job_rx));
 		collect(entries, records, cache, ev_rx, &bars, &frames)
-	})?;
+	});
 	mp.clear().ok();
 	Ok(())
 }
@@ -300,14 +303,25 @@ fn collect(
 	events: Receiver<Event>,
 	bars: &[ProgressBar; 3],
 	frames: &ProgressBar,
-) -> Result<()> {
+) {
 	let mut pending: HashMap<usize, Pending> = HashMap::new();
 	let mut dirty = Vec::new();
 	let progress = |i: usize| match entries[i].kind {
 		Kind::Image => &bars[1],
 		Kind::Video => &bars[2],
 	};
-	for ev in events {
+	let mut saving = true;
+	let mut saved = Instant::now();
+	loop {
+		if dirty.len() >= FLUSH || saved.elapsed() >= FLUSH_EVERY {
+			save(entries, records, cache, &mut dirty, &mut saving);
+			saved = Instant::now();
+		}
+		let ev = match events.recv_timeout(FLUSH_EVERY) {
+			Ok(ev) => ev,
+			Err(RecvTimeoutError::Timeout) => continue,
+			Err(RecvTimeoutError::Disconnected) => break,
+		};
 		let idx = match ev {
 			Event::Hashed(i, h) => {
 				records[i].hash = Some(h);
@@ -355,22 +369,36 @@ fn collect(
 				progress(i).inc(1);
 			}
 		}
-		if dirty.len() >= FLUSH {
-			flush(entries, records, cache, &mut dirty)?;
-		}
 	}
-	flush(entries, records, cache, &mut dirty)
+	save(entries, records, cache, &mut dirty, &mut saving);
+}
+
+/// Caches the `dirty` records. After a failure (a full disk, say) the run
+/// carries on without the cache: its results are still worth showing.
+fn save(
+	entries: &[Entry],
+	records: &mut [Record],
+	cache: &mut Cache,
+	dirty: &mut Vec<usize>,
+	saving: &mut bool,
+) {
+	if *saving && let Err(e) = flush(entries, records, cache, dirty) {
+		*saving = false;
+		eprintln!(
+			"cannot save to the cache, carrying on without: {e:#}"
+		);
+	}
+	dirty.clear();
 }
 
 fn flush(
 	entries: &[Entry],
-	records: &[Record],
+	records: &mut [Record],
 	cache: &mut Cache,
-	dirty: &mut Vec<usize>,
+	dirty: &[usize],
 ) -> Result<()> {
 	cache.store(dirty
 		.iter()
 		.map(|&i| (entries[i].path.as_path(), &records[i])))?;
-	dirty.clear();
 	Ok(())
 }

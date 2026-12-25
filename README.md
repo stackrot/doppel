@@ -63,8 +63,9 @@ doppel ~/Pictures ~/Videos
 doppel keeps what it learns about each file in `~/.cache/doppel/cache.sqlite`
 and only analyses new or changed files on later runs. It skips hidden
 directories (including the Trash), does not follow symlinks, and counts
-hardlinks to the same file once. Files that could not be decoded are listed
-at the end and tried again next time.
+hardlinks to the same file once. Results are saved every few seconds, so an
+interrupted scan picks up where it stopped. Files that could not be decoded
+are listed at the end and tried again next time.
 
 | Option | Effect |
 | --- | --- |
