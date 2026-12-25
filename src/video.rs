@@ -36,21 +36,22 @@ pub struct Shot {
 	pub thumb: Vec<u8>,
 }
 
+/// Reads a file's header, and the packets around its last keyframe and at its
+/// start.
 pub fn probe(path: &Path) -> Result<Probe> {
+	// Past the end of anything, which leaves it at the last keyframe, then
+	// back for the first packet. It has to be this way round: ffprobe
+	// stops once it has read as many packets as an interval asks for.
+	const ENDS: &str = "999999%,0%+#1";
 	let out = Command::new("ffprobe")
-		.args([
-			"-v",
-			"error",
-			"-select_streams",
-			"v:0",
-			"-read_intervals",
-			"%+#1",
-			"-show_entries",
-		])
+		.args(["-v", "error", "-select_streams", "v:0"])
+		.args(["-read_intervals", ENDS, "-show_entries"])
 		.arg(concat!(
-			"stream=codec_name,width,height,duration:packet=pts_time:",
+			"stream=codec_name,width,height,duration:",
+			"packet=pts_time,duration_time:",
 			"stream_tags=DURATION:",
-			"stream_side_data=rotation:format=format_name,duration,start_time,bit_rate"
+			"stream_side_data=rotation:",
+			"format=format_name,duration,start_time,bit_rate"
 		))
 		.args(["-of", "json"])
 		.arg(path)
@@ -87,7 +88,12 @@ pub fn probe(path: &Path) -> Result<Probe> {
 		..Default::default()
 	};
 	let opens = num(&v["format"]["start_time"]).unwrap_or(0.0);
-	let start = num(&v["packets"][0]["pts_time"]).unwrap_or(opens);
+	let packets = v["packets"].as_array().into_iter().flatten();
+	let ends = span(packets.filter_map(|p| {
+		let start = num(&p["pts_time"])?;
+		Some((start, num(&p["duration_time"]).unwrap_or(0.0)))
+	}));
+	let start = ends.map_or(opens, |(first, _)| first);
 	let stored = num(&stream["duration"]).unwrap_or(info.duration);
 	let container = v["format"]["format_name"].as_str().unwrap_or("");
 	let track = if container.contains("matroska") {
@@ -98,41 +104,18 @@ pub fn probe(path: &Path) -> Result<Probe> {
 	} else {
 		stored.min(info.duration - (start - opens))
 	};
-	let first = num(&v["packets"][0]["pts_time"]);
-	if let Some((first, end)) = first.zip(footage_end(path)) {
+	if let Some((first, end)) = ends {
 		info.footage = end - first;
 	}
 	Ok(Probe { info, turn, track })
 }
 
-/// When the last frame ends. The stated length doesn't tell: it may include a
-/// late start, or sound that outlasts the picture. `None` where ffprobe can't
-/// go to the end, or finds no timestamps there.
-fn footage_end(path: &Path) -> Option<f64> {
-	// Past the end of anything, which leaves it at the last keyframe.
-	const END: &str = "999999%";
-	let out = Command::new("ffprobe")
-		.args(["-v", "error", "-select_streams", "v:0"])
-		.args(["-read_intervals", END, "-of", "csv=p=0"])
-		.args(["-show_entries", "packet=pts_time,duration_time"])
-		.arg(path)
-		.stdin(Stdio::null())
-		.stderr(Stdio::null())
-		.output()
-		.ok()?;
-	last_end(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// The latest end among lines of "start,length", in no fixed order.
-fn last_end(packets: &str) -> Option<f64> {
-	packets.lines()
-		.filter_map(|line| {
-			let mut parts = line.split(',');
-			let start: f64 = parts.next()?.parse().ok()?;
-			let len = parts.next().and_then(|l| l.parse().ok());
-			Some(start + len.unwrap_or(0.0))
-		})
-		.reduce(f64::max)
+/// When the first of some (start, length) packets starts and the last ends.
+/// They come in no fixed order. The length a file states doesn't tell: it may
+/// include a late start, or sound that outlasts the picture.
+fn span(packets: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64)> {
+	packets.map(|(start, len)| (start, start + len))
+		.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// Seconds in Matroska's HH:MM:SS.fraction.
@@ -338,12 +321,12 @@ mod tests {
 	}
 
 	#[test]
-	fn finds_the_last_frame() {
-		// B-frames come out of order.
-		let packets = "9.0,0.5\n10.0,0.5\n9.5,0.5\nN/A,N/A\n";
-		assert_eq!(last_end(packets), Some(10.5));
-		assert_eq!(last_end("3.0,N/A\n"), Some(3.0));
-		assert_eq!(last_end(""), None);
+	fn finds_the_first_and_last_frames() {
+		// The end comes first, and B-frames out of order.
+		let packets = [(9.0, 0.5), (10.0, 0.5), (9.5, 0.5), (0.1, 0.5)];
+		assert_eq!(span(packets.into_iter()), Some((0.1, 10.5)));
+		assert_eq!(span([(3.0, 0.0)].into_iter()), Some((3.0, 3.0)));
+		assert_eq!(span([].into_iter()), None);
 	}
 
 	#[test]
