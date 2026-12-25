@@ -31,6 +31,9 @@ use crate::video;
 
 const PREVIEW_SHORT: u32 = 720;
 const PREVIEW_CACHE: usize = 48;
+/// Members of the next group loaded ahead. With the selected member's
+/// neighbours these must fit in PREVIEW_CACHE, or previews evict each other.
+const PREVIEW_NEXT: usize = 6;
 
 struct Request {
 	entry: usize,
@@ -88,8 +91,9 @@ impl Previews {
 		.ok();
 	}
 
-	/// Folds finished loads in; returns whether anything changed.
-	fn poll(&mut self) -> bool {
+	/// Folds finished loads in, making room by dropping the oldest that
+	/// isn't in `wanted`; returns whether anything changed.
+	fn poll(&mut self, wanted: &[usize]) -> bool {
 		let mut changed = false;
 		while let Ok((entry, img)) = self.rx.try_recv() {
 			changed = true;
@@ -103,7 +107,12 @@ impl Previews {
 			);
 			self.order.push_back(entry);
 			if self.order.len() > PREVIEW_CACHE {
-				let old = self.order.pop_front().unwrap();
+				let spare = self
+					.order
+					.iter()
+					.position(|e| !wanted.contains(e))
+					.unwrap_or(0);
+				let old = self.order.remove(spare).unwrap();
 				self.ready.remove(&old);
 				self.asked.remove(&old);
 			}
@@ -260,23 +269,45 @@ impl App<'_> {
 					}
 					dirty = true;
 				}
-				dirty |= self.previews.poll();
+				dirty |= self.previews.poll(&self.wanted());
 			}
 		}
 	}
 
 	fn prefetch(&mut self) {
-		let (g, n) = (self.group(), self.groups.len());
-		for gi in [g, (g + 1).min(n - 1)] {
-			for m in &self.groups[gi].members {
-				let e = m.entry;
-				self.previews.want(
-					e,
-					&self.entries[e],
-					&self.records[e],
-				);
-			}
+		for e in self.wanted() {
+			self.previews.want(
+				e,
+				&self.entries[e],
+				&self.records[e],
+			);
 		}
+	}
+
+	/// Entries to have previews ready for, most urgent first: the
+	/// selected member, the two it is shown against, its neighbours,
+	/// then the start of the next group.
+	fn wanted(&self) -> Vec<usize> {
+		let (g, m) = (self.group(), self.member());
+		let Some(group) = self.groups.get(g) else {
+			return Vec::new();
+		};
+		let mut near: Vec<usize> = (0..group.members.len()).collect();
+		near.sort_by_key(|&i| match i {
+			_ if i == m => 0,
+			0 | 1 => 1,
+			_ => 1 + i.abs_diff(m),
+		});
+		near.truncate(PREVIEW_CACHE - PREVIEW_NEXT);
+		let next = self.groups.get(g + 1);
+		near.iter()
+			.map(|&i| &group.members[i])
+			.chain(next
+				.into_iter()
+				.flat_map(|n| &n.members)
+				.take(PREVIEW_NEXT))
+			.map(|m| m.entry)
+			.collect()
 	}
 
 	/// Returns false to quit.
@@ -304,6 +335,12 @@ impl App<'_> {
 		}
 		// Messages last until the next key, then the key help returns.
 		self.status.clear();
+		if self.groups.is_empty() {
+			return !matches!(
+				code,
+				KeyCode::Char('q') | KeyCode::Esc
+			);
+		}
 		let (g, m) = (self.group(), self.member());
 		let members = self.groups[g].members.len();
 		match code {
