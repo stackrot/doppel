@@ -1,7 +1,7 @@
 //! Turns hashes and embeddings into duplicate groups.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use burn_tensor::Device;
@@ -186,7 +186,7 @@ fn video_edges(
 		frames[o as usize] += 1;
 	}
 	// Distinct (frame, other video) matches, counted per video pair.
-	let mut seen = std::collections::HashSet::new();
+	let mut seen = HashSet::new();
 	let mut cover: HashMap<(u32, u32), u32> = HashMap::new();
 	for h in &hits {
 		let (va, vb) = (owners[h.row], owners[h.col]);
@@ -292,7 +292,7 @@ fn components(
 			.cmp(&degree(a))
 			.then(by_rank(&units[a][0], &units[b][0]))
 	});
-	let mut claimed = std::collections::HashSet::new();
+	let mut claimed = HashSet::new();
 	let mut groups = Vec::new();
 	for u in order {
 		if claimed.contains(&u) {
@@ -385,6 +385,19 @@ fn components(
 				.cmp(&reclaimable(entries, a)))
 	});
 	groups
+}
+
+/// Exact and near groups: everything but the keeper. Otherwise only the
+/// redundant byte-identical copies, keeping the best-ranked of each set.
+pub fn default_marks(g: &Group) -> Vec<bool> {
+	if g.link <= Link::Near {
+		return (0..g.members.len()).map(|i| i > 0).collect();
+	}
+	let mut seen = HashSet::new();
+	g.members
+		.iter()
+		.map(|m| m.set.is_some_and(|s| !seen.insert(s)))
+		.collect()
 }
 
 /// Bytes freed by keeping only the suggested keeper.

@@ -70,7 +70,7 @@ hardlinks to the same file once.
 | `-t, --threshold` | How alike two images must be to match, from 0 to 1 (default 0.70). Lower values catch heavier edits but also more look-alike photos. |
 | `--frame-threshold` | The same for video frames (default 0.60). |
 | `-e, --exact` | Only find byte-identical files. No decoding, no GPU. |
-| `--json` | Print the groups as JSON instead of opening the review screen. |
+| `--json` | Print the groups as JSON instead of opening the review screen. `keep` is false for the files the review screen would mark. A name that isn't valid UTF-8 also gets a `path_bytes` array. |
 | `--no-vaapi` | Decode video on the CPU. |
 
 `doppel --help` lists the rest.

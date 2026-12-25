@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -107,7 +109,10 @@ fn weights() -> Result<PathBuf> {
 
 #[derive(Serialize)]
 struct JsonMember<'a> {
-	path: &'a Path,
+	path: Cow<'a, str>,
+	/// The exact name, when `path` had to replace bytes that aren't UTF-8.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	path_bytes: Option<&'a [u8]>,
 	size: u64,
 	link: Link,
 	score: f32,
@@ -140,16 +145,26 @@ fn print_json(
 			members: g
 				.members
 				.iter()
-				.enumerate()
-				.map(|(n, m)| JsonMember {
-					path: &entries[m.entry].path,
-					size: entries[m.entry].size,
-					link: m.link,
-					score: m.score,
-					keep: n == 0,
-					leader: m.leader,
-					set: m.set,
-					info: records[m.entry].info.as_ref(),
+				.zip(group::default_marks(g))
+				.map(|(m, trash)| {
+					let e = &entries[m.entry];
+					let path = e.path.to_string_lossy();
+					let raw = e.path.as_os_str().as_bytes();
+					let lossy = e.path.to_str().is_none();
+					JsonMember {
+						path,
+						path_bytes: lossy
+							.then_some(raw),
+						size: e.size,
+						link: m.link,
+						score: m.score,
+						keep: !trash,
+						leader: m.leader,
+						set: m.set,
+						info: records[m.entry]
+							.info
+							.as_ref(),
+					}
 				})
 				.collect(),
 		})
