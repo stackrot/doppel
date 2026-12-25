@@ -58,7 +58,7 @@ pub struct Decoded {
 	pub width: u32,
 	pub height: u32,
 	/// Also the pages of a TIFF, of which only the first is read, or 0 if
-	/// they can't be counted.
+	/// they can't be counted or that one is a thumbnail.
 	pub frames: u32,
 	/// Seconds an animation runs for, 0 for a still.
 	pub duration: f64,
@@ -584,7 +584,8 @@ fn webp_lossless(bytes: &[u8]) -> bool {
 	false
 }
 
-/// Whether a TIFF's first page is stored without loss, and its page count.
+/// Whether a TIFF's first page is stored without loss, and its page count, or
+/// 0 if that first page is only a thumbnail of another.
 /// `None` for anything malformed, and for BigTIFF.
 fn tiff(bytes: &[u8]) -> Option<(bool, u32)> {
 	const PALETTE: u32 = 3;
@@ -622,16 +623,19 @@ fn tiff(bytes: &[u8]) -> Option<(bool, u32)> {
 	let lossless = kept.contains(&get(first, 259).unwrap_or(1))
 		&& get(first, 258).unwrap_or(1) >= 8
 		&& get(first, 262) != Some(PALETTE);
+	let thumbnail = |page| get(page, 254).unwrap_or(0) & 1 == 1;
+	if thumbnail(first) {
+		return Some((lossless, 0));
+	}
 	let (mut pages, mut page) = (0, first);
 	for _ in 0..MAX_PAGES {
-		// The lowest bit marks a thumbnail of another page.
-		pages += (get(page, 254).unwrap_or(0) & 1 == 0) as u32;
+		pages += !thumbnail(page) as u32;
 		page = int(page + 2 + 12 * int(page, 2)? as usize, 4)? as usize;
 		if page == 0 {
 			break;
 		}
 	}
-	Some((lossless, pages.max(1)))
+	Some((lossless, pages))
 }
 
 /// The widest gap between a pixel's channels: 0 when all is grey.
@@ -1135,6 +1139,10 @@ mod tests {
 			b.extend(next.to_le_bytes());
 		}
 		assert_eq!(tiff(&b), Some((true, 2)));
+		// Tag 254 is the first of the first page.
+		let mut first = b.clone();
+		first[18] = 1;
+		assert_eq!(tiff(&first), Some((true, 0)));
 		// A chain that loops must still end.
 		let at = b.len() - 4;
 		b[at] = 8;

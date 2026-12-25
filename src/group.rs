@@ -231,6 +231,7 @@ fn maybe_near(a: &Record, b: &Record) -> bool {
 		&& same_length(a, b, 0.1)
 		// Only the first page of several has been looked at.
 		&& !paged(a)
+		&& !paged(b)
 		// Byte-identical files are linked already.
 		&& (a.hash.is_none() || a.hash != b.hash)
 }
@@ -735,6 +736,11 @@ mod tests {
 		// Pages of a TIFF, which have no length.
 		assert!(!maybe_near(&run(0.0), &run(0.0)));
 		assert!(!maybe_near(&still, &run(0.0)));
+		// 0 when they can't be counted, whichever file comes first.
+		let mut unknown = image(1);
+		unknown.info.as_mut().unwrap().frames = 0;
+		assert!(!maybe_near(&still, &unknown));
+		assert!(!maybe_near(&unknown, &still));
 	}
 
 	#[test]
