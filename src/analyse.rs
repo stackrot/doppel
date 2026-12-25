@@ -268,9 +268,6 @@ fn analyse_video(
 	let ev = match res {
 		Ok(n) => {
 			probe.info.damaged = video::incomplete(&probe, n);
-			if probe.info.duration <= 0.0 {
-				probe.info.duration = video::length(&probe, n);
-			}
 			let done = Pending {
 				info: Some(probe.info),
 				thumbs: Some(thumbs),

@@ -386,13 +386,15 @@ fn video_edges(
 		let mut link = Link::Similar;
 		if ca >= NEAR_COVER
 			&& cb >= NEAR_COVER
+			&& timed(&records[ia])
+			&& timed(&records[ib])
 			&& same_length(&records[ia], &records[ib], 1.0)
 		{
 			let ta = thumbs(entries, records, cache, ia)?;
 			let tb = thumbs(entries, records, cache, ib)?;
 			if same_footage(&ta, &tb) {
 				link = Link::Near;
-				if is_static(&ta) {
+				if is_static(&ta) || is_static(&tb) {
 					still.push((ia.min(ib), ia.max(ib)));
 				}
 			}
@@ -443,6 +445,12 @@ fn is_static(thumbs: &[u8]) -> bool {
 	let frames = thumbs.as_chunks::<{ decode::THUMB_LEN }>().0;
 	let same = frames.windows(2).filter(|w| same_thumb(&w[0], &w[1]));
 	same.count() * 2 >= frames.len() - 1
+}
+
+/// Whether a video's length is known. Files written to a pipe or streamed
+/// live don't store one, and then nothing shows that two are the same.
+fn timed(r: &Record) -> bool {
+	r.info.as_ref().is_some_and(|i| i.duration > 0.0)
 }
 
 /// Lengths within 2%, or `slack` seconds.

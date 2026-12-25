@@ -50,7 +50,7 @@ pub fn probe(path: &Path) -> Result<Probe> {
 		.arg(concat!(
 			"stream=codec_name,width,height,duration:packet=pts_time:",
 			"stream_tags=DURATION:",
-			"stream_side_data=rotation:format=duration,start_time,bit_rate"
+			"stream_side_data=rotation:format=format_name,duration,start_time,bit_rate"
 		))
 		.args(["-of", "json"])
 		.arg(path)
@@ -78,7 +78,7 @@ pub fn probe(path: &Path) -> Result<Probe> {
 	if turn % 180 == 90 {
 		(width, height) = (height, width);
 	}
-	let info = Info {
+	let mut info = Info {
 		width,
 		height,
 		duration: num(&v["format"]["duration"]).unwrap_or(0.0),
@@ -86,15 +86,19 @@ pub fn probe(path: &Path) -> Result<Probe> {
 		bitrate: num(&v["format"]["bit_rate"]).unwrap_or(0.0) as u64,
 		..Default::default()
 	};
-	// Matroska counts a track's length from the start of the file, even if
-	// its picture starts late, as in clips cut without re-encoding. Only
-	// the first packet tells: it reports one start for every track too.
 	let opens = num(&v["format"]["start_time"]).unwrap_or(0.0);
 	let start = num(&v["packets"][0]["pts_time"]).unwrap_or(opens);
-	let track = num(&stream["duration"])
-		.or_else(|| clock(stream["tags"]["DURATION"].as_str()?))
-		.unwrap_or(info.duration)
-		.min(opens + info.duration - start);
+	let stored = num(&stream["duration"]).unwrap_or(info.duration);
+	let container = v["format"]["format_name"].as_str().unwrap_or("");
+	let track = if container.contains("matroska") {
+		// Lengths count from zero here, however late the file starts,
+		// and only the tag is sure to be the track's own.
+		let tag = stream["tags"]["DURATION"].as_str().and_then(clock);
+		info.duration = (info.duration - opens).max(0.0);
+		tag.map_or(stored, |t| t.min(stored)) - start
+	} else {
+		stored.min(info.duration - (start - opens))
+	};
 	Ok(Probe { info, turn, track })
 }
 
@@ -109,11 +113,6 @@ fn clock(s: &str) -> Option<f64> {
 /// lengths differ slightly are still sampled at the same moments.
 fn interval(p: &Probe) -> f64 {
 	INTERVAL.max((p.info.duration / MAX_FRAMES * 2.0).ceil() / 2.0)
-}
-
-/// Roughly how long `n` sampled frames last, for files that don't say.
-pub fn length(p: &Probe, n: usize) -> f64 {
-	n as f64 * interval(p)
 }
 
 /// Whether `n` sampled frames are too few for the footage's length, which
