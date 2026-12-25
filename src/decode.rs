@@ -204,33 +204,35 @@ pub fn difference(a: &[Detail], b: &[Detail]) -> f32 {
 		.fold(0.0, f32::max)
 }
 
+/// For every value of a `C`-channel picture `w` pixels wide, its sum with the
+/// eight around it. Pixels at an edge stand in for those beyond it.
+fn box_sums<const C: usize>(px: &[u8], w: usize) -> Vec<u16> {
+	let rows: Vec<&[u8]> = px.chunks_exact(w * C).collect();
+	let mut out = Vec::with_capacity(px.len());
+	// Sums down each column, with one more pixel at both ends.
+	let mut wide = vec![0u16; (w + 2) * C];
+	for (y, row) in rows.iter().enumerate() {
+		let up = rows[y.saturating_sub(1)];
+		let down = rows[(y + 1).min(rows.len() - 1)];
+		let around = row.iter().zip(up).zip(down);
+		for (sum, ((&a, &b), &c)) in wide[C..].iter_mut().zip(around) {
+			*sum = a as u16 + b as u16 + c as u16;
+		}
+		wide.copy_within(C..2 * C, 0);
+		wide.copy_within(w * C..(w + 1) * C, (w + 1) * C);
+		let across = wide.iter().zip(&wide[C..]).zip(&wide[2 * C..]);
+		out.extend(across.map(|((a, b), c)| a + b + c));
+	}
+	out
+}
+
 /// The widest gap between channels anywhere, 0 when all is grey. Softened, so
 /// that one noisy pixel counts for little.
 fn spread(img: &RgbImage) -> f32 {
-	let (w, h) = img.dimensions();
-	let mut widest = 0;
-	for y in 0..h {
-		let rows = [y.saturating_sub(1), y, (y + 1).min(h - 1)];
-		for x in 0..w {
-			let columns =
-				[x.saturating_sub(1), x, (x + 1).min(w - 1)];
-			let mut sum = [0u32; 3];
-			for (y, x) in rows
-				.iter()
-				.flat_map(|&y| columns.map(|x| (y, x)))
-			{
-				for (s, v) in sum
-					.iter_mut()
-					.zip(img.get_pixel(x, y).0)
-				{
-					*s += v as u32;
-				}
-			}
-			let [r, g, b] = sum;
-			widest = widest.max(r.max(g).max(b) - r.min(g).min(b));
-		}
-	}
-	widest as f32 / 9.0
+	let sums = box_sums::<3>(img.as_raw(), img.width() as usize);
+	let gap = |[r, g, b]: &[u16; 3]| r.max(g).max(b) - r.min(g).min(b);
+	let widest = sums.as_chunks::<3>().0.iter().map(gap).max();
+	widest.unwrap_or(0) as f32 / 9.0
 }
 
 /// Whether one picture has colour the other has lost. Compression weakens
@@ -261,23 +263,10 @@ fn differ(a: &Detail, b: &Detail) -> f32 {
 
 /// 3 x 3 box blur, so resampling and compression noise count for less.
 fn soften(img: &GrayImage) -> Vec<f32> {
-	const N: usize = DETAIL as usize;
-	let px = img.as_raw();
-	let at = |x: usize, y: usize| px[y * N + x] as f32;
-	let mut out = Vec::with_capacity(px.len());
-	for y in 0..N {
-		let (up, down) = (y.saturating_sub(1), (y + 1).min(N - 1));
-		for x in 0..N {
-			let (left, right) =
-				(x.saturating_sub(1), (x + 1).min(N - 1));
-			let sum: f32 = [up, y, down]
-				.iter()
-				.map(|&y| at(left, y) + at(x, y) + at(right, y))
-				.sum();
-			out.push(sum / 9.0);
-		}
-	}
-	out
+	box_sums::<1>(img.as_raw(), img.width() as usize)
+		.into_iter()
+		.map(|sum| sum as f32 / 9.0)
+		.collect()
 }
 
 /// The largest `block` anywhere, each lined up to within SHIFT pixels first:
@@ -998,6 +987,18 @@ mod tests {
 
 	fn apart(a: &Path, b: &Path) -> f32 {
 		difference(&details(a).unwrap(), &details(b).unwrap())
+	}
+
+	#[test]
+	fn box_sums_repeat_the_edges() {
+		// 1 2 3
+		// 4 5 6
+		let sums = box_sums::<1>(&[1, 2, 3, 4, 5, 6], 3);
+		assert_eq!(sums, [21, 27, 33, 30, 36, 42]);
+		let pairs = [1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60];
+		let sums = box_sums::<2>(&pairs, 3);
+		assert_eq!(sums[..4], [21, 210, 27, 270]);
+		assert_eq!(box_sums::<1>(&[255], 1), [2295]);
 	}
 
 	#[test]
