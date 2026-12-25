@@ -13,8 +13,8 @@ use half::f16;
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::metadata::Orientation;
 use image::{
-	AnimationDecoder, DynamicImage, Frames, GrayImage, ImageError,
-	ImageFormat, RgbImage,
+	AnimationDecoder, DynamicImage, Frames, GrayImage, ImageDecoder,
+	ImageError, ImageFormat, Limits, RgbImage,
 };
 
 use crate::model::{GRID, PATCH, PATCH_LEN, SIDE, TOKENS};
@@ -391,19 +391,29 @@ fn opaque(img: DynamicImage) -> RgbImage {
 	out
 }
 
+fn limits() -> Limits {
+	let mut limits = Limits::default();
+	// Compositing holds two frames besides the canvas.
+	limits.max_alloc = Some(MAX_BYTES * 3);
+	limits
+}
+
 /// The frames of a GIF, or of an animated WebP or PNG.
 fn animated(bytes: &[u8]) -> Option<Frames<'_>> {
 	let r = Cursor::new(bytes);
 	match image::guess_format(bytes).ok()? {
 		ImageFormat::Gif => {
-			Some(GifDecoder::new(r).ok()?.into_frames())
+			// A frame may claim to be larger than the canvas.
+			let mut d = GifDecoder::new(r).ok()?;
+			d.set_limits(limits()).ok()?;
+			Some(d.into_frames())
 		}
 		ImageFormat::WebP => {
 			let d = WebPDecoder::new(r).ok()?;
 			d.has_animation().then(|| d.into_frames())
 		}
 		ImageFormat::Png => {
-			let d = PngDecoder::new(r).ok()?;
+			let d = PngDecoder::with_limits(r, limits()).ok()?;
 			if !d.is_apng().ok()? {
 				return None;
 			}
@@ -423,15 +433,17 @@ fn check_size(bytes: &[u8]) -> Result<()> {
 	Ok(())
 }
 
-/// Reduces the short side to `short`, so a large animation's MOMENTS can be
-/// held together.
+/// Reduces the short side to `short`, and long strips further, so that an
+/// animation's MOMENTS fit in MAX_BYTES together.
 fn shrink(img: RgbImage, short: u32) -> RgbImage {
 	let (w, h) = img.dimensions();
-	let min = w.min(h);
-	if min <= short {
+	let area = w as f64 * h as f64;
+	let room = (MAX_BYTES / MOMENTS as u64 / 3) as f64;
+	let by = (short as f64 / w.min(h) as f64).min((room / area).sqrt());
+	if by >= 1.0 {
 		return img;
 	}
-	let to = |v: u32| (v as u64 * short as u64 / min as u64) as u32;
+	let to = |v: u32| ((v as f64 * by) as u32).max(1);
 	let opts = ResizeOptions::new()
 		.resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
 	resize(&img, to(w), to(h), &opts)
@@ -938,6 +950,25 @@ mod tests {
 		gif[6..10].fill(0xff);
 		std::fs::write(&path, gif).unwrap();
 		assert!(image(&path).is_err());
+
+		// Or the first frame's, on a canvas of a fair size.
+		film(&path, 40, 3);
+		let mut gif = std::fs::read(&path).unwrap();
+		let at = gif
+			.windows(9)
+			.position(|w| w == [0x2c, 0, 0, 0, 0, 200, 0, 120, 0]);
+		let at = at.unwrap() + 5;
+		gif[at..at + 4].fill(0xff);
+		let first = animated(&gif).unwrap().next().unwrap();
+		assert!(matches!(first, Err(ImageError::Limits(_))));
+	}
+
+	#[test]
+	fn shrinks_long_strips_too() {
+		let strip = RgbImage::new(1000, 60_000);
+		let (w, h) = shrink(strip, 1024).dimensions();
+		let all = w as u64 * h as u64 * 3 * MOMENTS as u64;
+		assert!(all <= MAX_BYTES && w > 500);
 	}
 
 	#[test]
