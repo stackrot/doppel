@@ -13,18 +13,20 @@ on:
 
 permissions: {}
 
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
     container: archlinux:latest
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
       CARGO_INCREMENTAL: "0"
     steps:
-      - run: pacman -Syu --noconfirm --needed base-devel git github-cli rust libjpeg-turbo sqlite libxkbcommon-x11 fontconfig
+      - run: pacman -Syu --noconfirm --needed base-devel git rust libjpeg-turbo sqlite libxkbcommon-x11 fontconfig
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
@@ -37,11 +39,28 @@ jobs:
           cp LICENSE assets/doppel.desktop assets/doppel.svg "$name/"
           strip -o "$name/doppel" target/release/doppel
           tar --zstd -cf "$name.tar.zst" "$name"
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: "*.tar.zst"
+          if-no-files-found: error
+
+  # On its own, so that no crate's build script runs next to a token that can
+  # write to the repository.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+      - run: |
           gh release view "$TAG" >/dev/null 2>&1 ||
             gh release create "$TAG" --verify-tag --title "doppel ${TAG#v}" --generate-notes
           gh release upload "$TAG" "doppel-${TAG#v}-x86_64.tar.zst"
