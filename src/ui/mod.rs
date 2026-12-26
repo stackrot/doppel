@@ -226,11 +226,11 @@ impl Doppel {
 				.text_2xl()
 				.font_weight(FontWeight::SEMIBOLD)
 				.child("Find duplicate images and videos"))
-			.child(div().max_w(px(560.0)).text_center().child(said
-				.unwrap_or_else(|| {
-					"Choose the folders to look in, or drop \
-					them here."
-						.into()
+			.child(div()
+				.max_w(px(560.0))
+				.text_center()
+				.child(said.unwrap_or_else(|| {
+					"You can also drop folders here.".into()
 				})))
 			.child(primary("choose", "Choose folders", "", t)
 				.on_click(cx.listener(
