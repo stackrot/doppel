@@ -1,0 +1,47 @@
+name: Release
+
+# Builds the program that packaging/aur-bin installs, so that nobody has to
+# compile some 600 crates to try doppel.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build
+        required: true
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git github-cli rust libjpeg-turbo sqlite libxkbcommon-x11 fontconfig
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - run: cargo build --locked --release
+      - name: Pack
+        run: |
+          name="doppel-${TAG#v}-x86_64"
+          mkdir "$name"
+          cp LICENSE assets/doppel.desktop assets/doppel.svg "$name/"
+          strip -o "$name/doppel" target/release/doppel
+          tar --zstd -cf "$name.tar.zst" "$name"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "doppel ${TAG#v}" --generate-notes
+          gh release upload "$TAG" "doppel-${TAG#v}-x86_64.tar.zst"
