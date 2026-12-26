@@ -1,0 +1,43 @@
+# Maintainer: stackrot <12356672+stackrot at users dot noreply dot github dot com>
+
+pkgname=doppel-bin
+_name=${pkgname%-bin}
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Finds duplicate, resized and edited copies of images and videos using the GPU"
+arch=('x86_64')
+url="https://github.com/stackrot/doppel"
+license=('MIT')
+depends=(
+  'curl'
+  'ffmpeg'
+  'glibc'
+  'libgcc'
+  'libjpeg-turbo'
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'sqlite'
+  'vulkan-driver'
+  'vulkan-icd-loader'
+  'wayland'
+)
+optdepends=(
+  'libva-driver: decode video on the GPU'
+  'xdg-desktop-portal: choose folders from the window'
+)
+provides=("$_name=$pkgver")
+conflicts=("$_name")
+# Stripped already.
+options=('!debug' '!strip')
+_release="$_name-$pkgver-$CARCH"
+source=("$url/releases/download/v$pkgver/$_release.tar.zst")
+sha256sums=('bc27fca291673d8f801a5353239f9361b91ddf9f55a5f0b9e7d15b7a0c0f9ecc')
+
+package() {
+  cd "$_release"
+  install -Dm755 doppel -t "$pkgdir/usr/bin"
+  install -Dm644 doppel.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 doppel.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}

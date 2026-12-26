@@ -1,0 +1,29 @@
+pkgbase = doppel-bin
+	pkgdesc = Finds duplicate, resized and edited copies of images and videos using the GPU
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/stackrot/doppel
+	arch = x86_64
+	license = MIT
+	depends = curl
+	depends = ffmpeg
+	depends = glibc
+	depends = libgcc
+	depends = libjpeg-turbo
+	depends = libxcb
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = sqlite
+	depends = vulkan-driver
+	depends = vulkan-icd-loader
+	depends = wayland
+	optdepends = libva-driver: decode video on the GPU
+	optdepends = xdg-desktop-portal: choose folders from the window
+	provides = doppel=0.1.0
+	conflicts = doppel
+	options = !debug
+	options = !strip
+	source = https://github.com/stackrot/doppel/releases/download/v0.1.0/doppel-0.1.0-x86_64.tar.zst
+	sha256sums = bc27fca291673d8f801a5353239f9361b91ddf9f55a5f0b9e7d15b7a0c0f9ecc
+
+pkgname = doppel-bin

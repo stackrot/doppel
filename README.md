@@ -42,7 +42,15 @@ tried.
 
 ## Install
 
-Clone the repository, then:
+Clone the repository first. On Arch, this installs a prebuilt package, with an
+entry in the application menu:
+
+```
+cd packaging/aur-bin && makepkg -si
+```
+
+`packaging/aur` compiles it instead, which takes several minutes. On other
+distributions, use Cargo:
 
 ```
 cargo install --path .
