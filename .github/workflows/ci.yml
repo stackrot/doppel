@@ -9,6 +9,7 @@ on:
     paths-ignore:
       - "**/*.md"
       - docs/**
+      - packaging/**
       - .gitignore
       - .github/ISSUE_TEMPLATE/**
       - .github/dependabot.yml
@@ -41,6 +42,9 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          # A cache is never replaced, so one saved by a run that stopped
+          # early would leave every later run to compile the rest.
+          cache-on-failure: false
       - run: cargo fmt --check
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked --release
