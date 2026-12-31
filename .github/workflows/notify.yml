@@ -1,12 +1,12 @@
 name: Notify
 
-# pull_request_target, so the job can comment on PRs from forks. It never
+# pull_request_target, so the job can act on PRs from forks. It never
 # checks out the PR's code.
 on:
   issues:
-    types: [labeled]
+    types: [opened, labeled]
   pull_request_target:
-    types: [labeled]
+    types: [opened, labeled]
 
 permissions: {}
 
