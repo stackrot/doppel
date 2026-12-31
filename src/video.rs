@@ -1,8 +1,9 @@
 //! Video probing and frame sampling through ffmpeg. Frames are taken at a
 //! fixed interval, so two encodes of the same footage are compared at the
 //! same moments whatever their keyframe placement. With VAAPI the whole
-//! stream decodes and scales on the GPU's VCN engines and only sampled
-//! frames are copied back.
+//! stream decodes on the GPU's VCN engines and only sampled frames are
+//! copied back. They are scaled in software either way: the GPU scales
+//! slightly differently, and matches would then vary with the decoder.
 
 use std::io::BufReader;
 use std::path::Path;
@@ -26,6 +27,8 @@ pub struct Probe {
 	pub info: Info,
 	/// Clockwise rotation needed for display: 0, 90, 180 or 270.
 	turn: u32,
+	/// ffmpeg's name for how the decoded pixels are stored.
+	pixels: String,
 	/// Length of the video track, which the file's own sound may outlast.
 	track: f64,
 }
@@ -47,7 +50,7 @@ pub fn probe(path: &Path) -> Result<Probe> {
 		.args(["-v", "error", "-select_streams", "v:0"])
 		.args(["-read_intervals", ENDS, "-show_entries"])
 		.arg(concat!(
-			"stream=codec_name,width,height,duration:",
+			"stream=codec_name,width,height,pix_fmt,duration:",
 			"packet=pts_time,duration_time:",
 			"stream_tags=DURATION:",
 			"stream_side_data=rotation:",
@@ -107,7 +110,12 @@ pub fn probe(path: &Path) -> Result<Probe> {
 	if let Some((first, end)) = ends {
 		info.footage = end - first;
 	}
-	Ok(Probe { info, turn, track })
+	Ok(Probe {
+		info,
+		turn,
+		pixels: stream["pix_fmt"].as_str().unwrap_or("").to_owned(),
+		track,
+	})
 }
 
 /// When the first of some (start, length) packets starts and the last ends.
@@ -183,6 +191,16 @@ pub fn frames(
 	Ok(done)
 }
 
+/// The layout VAAPI keeps 4:2:0 frames in, which is the only one a copy can
+/// ask for. Any other fails, and software decoding takes over.
+fn surface(pixels: &str) -> &'static str {
+	if pixels.contains("p10") {
+		"p010"
+	} else {
+		"nv12"
+	}
+}
+
 /// Runs one decoder, passing on the frames after the first `done`.
 fn sampled(
 	path: &Path,
@@ -195,19 +213,20 @@ fn sampled(
 	let (w, h) = scaled(probe);
 	let mut cmd = Command::new("ffmpeg");
 	cmd.args(["-nostdin", "-v", "error", "-noautorotate"]);
-	let filter = if vaapi {
+	let mut filter = format!("fps=1/{every},");
+	if vaapi {
 		cmd.args([
 			"-hwaccel",
 			"vaapi",
 			"-hwaccel_output_format",
 			"vaapi",
 		]);
-		format!("fps=1/{every},scale_vaapi=w={w}:h={h}:format=nv12,\
-			hwdownload,format=nv12")
+		let surface = surface(&probe.pixels);
+		filter += &format!("hwdownload,format={surface},");
 	} else {
 		cmd.args(["-threads", "4"]);
-		format!("fps=1/{every},scale={w}:{h}")
-	};
+	}
+	filter += &format!("scale={w}:{h}");
 	let mut child = cmd
 		.arg("-i")
 		.arg(path)
@@ -298,6 +317,7 @@ mod tests {
 		Probe {
 			info,
 			turn: 0,
+			pixels: "yuv420p".to_owned(),
 			track: duration,
 		}
 	}
@@ -318,6 +338,13 @@ mod tests {
 		assert_eq!(interval(&lasting(30.0)), 2.0);
 		let (a, b) = (lasting(7000.0), lasting(7001.5));
 		assert_eq!(interval(&a), interval(&b));
+	}
+
+	#[test]
+	fn copies_ten_bit_frames_whole() {
+		assert_eq!(surface("yuv420p"), "nv12");
+		assert_eq!(surface("yuvj420p"), "nv12");
+		assert_eq!(surface("yuv420p10le"), "p010");
 	}
 
 	#[test]
